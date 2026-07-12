@@ -3,6 +3,6 @@
   "devDependencies": {
     "zod": "^3",
     "@types/bun": "^1",
-    "typescript": "^6"
+    "typescript": "^7"
   }
 }

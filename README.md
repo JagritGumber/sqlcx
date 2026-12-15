@@ -307,17 +307,62 @@ WHERE o.slug = $2;
 
 Outer join nullability propagates to every target automatically (`string | null` in TypeScript, `str | None` in Python, `*string` in Go, and `Option<String>` in Rust).
 
+### Expressions, aggregates, and compound queries
+
+sqlcx infers accurate return types and nullability for SQL expressions, aggregates, and set operations across PostgreSQL, MySQL, and SQLite:
+
+```sql
+-- name: OrgBillingSummary :many
+SELECT
+  o.id AS org_id,
+  CAST(o.id AS TEXT) AS org_id_text,
+  COUNT(p.id) AS payment_count,
+  COALESCE(SUM(p.amount), 0) AS total_paid,
+  AVG(p.amount) AS avg_payment,
+  MIN(p.paid_at) AS first_paid_at,
+  CASE WHEN COUNT(p.id) > 0 THEN 'paying' ELSE 'free' END AS billing_state
+FROM orgs o
+LEFT JOIN payments p ON p.org_id = o.id
+GROUP BY o.id;
+
+-- name: HasOrgPayments :one
+SELECT EXISTS (SELECT 1 FROM payments WHERE org_id = $1) AS has_payments;
+
+-- name: SearchDirectory :many
+SELECT id, name AS label, bio AS detail FROM users WHERE name = $1
+UNION ALL
+SELECT id, slug, description FROM orgs WHERE slug = $2
+ORDER BY id;
+```
+
+- **Aggregates**: `COUNT(...)` is always non-null `bigint`; `SUM(...)`, `AVG(...)`, `MIN(...)`, and `MAX(...)` are nullable by default (matching SQL behavior over empty or all-NULL sets).
+- **`COALESCE` / `IFNULL` / `NULLIF`**: `COALESCE` becomes non-null whenever at least one argument is non-null (such as a fallback literal `'unassigned'` or `0`, or a `NOT NULL` column).
+- **`CAST(expr AS type)` and `expr::type`**: resolves dialect-aware SQL types (including PostgreSQL enums, arrays, and timezone types) while preserving the nullability of the inner expression.
+- **`EXISTS (...)` and `CASE WHEN`**: `EXISTS` / `NOT EXISTS` resolve to non-null `boolean`; `CASE WHEN ... THEN ... [ELSE ...] END` unifies branch types and is nullable if `ELSE` is omitted or any branch is nullable.
+- **Compound queries (`UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`)**: preserves output column names from the first branch, unifies nullability via logical OR across branches (including `NULL` literals and nullable joins), widens compatible numeric types, infers parameters per branch, and rejects arity or type mismatches.
+
+### Deterministic SQL query diagnostics
+
+During parsing (`sqlcx generate`, `sqlcx check`, and `sqlcx inspect`), sqlcx runs deterministic offline diagnostics and fails fast with structured error codes before emitting broken code:
+
+- `[unresolved_table]`: table referenced in `FROM`, `JOIN`, `INSERT INTO`, `UPDATE`, or `DELETE FROM` is not defined in the schema or an in-scope CTE.
+- `[unknown_column]`: column referenced in `SELECT`, `WHERE`, `ON`, `INSERT`, `UPDATE SET`, or `RETURNING` does not exist on the target table.
+- `[ambiguous_column]`: unqualified column in a multi-table `JOIN` matches more than one joined table (lists candidate tables and suggested qualified names).
+- `[parameter_gap]`: PostgreSQL `$N` placeholders skip an index (for example `$1` and `$3` without `$2`) or a `-- @param $N` annotation targets a missing parameter.
+
 ### Current SQL and DDL support
 
 sqlcx supports:
 
 - Single-table queries: `SELECT *`, `SELECT u.*`, partial `SELECT col1, col2 [AS alias]`, single-table qualified selects (`u.id, u.email AS user_email`), `INSERT ... VALUES (...)` (including mixed literals and functions), `UPDATE`, `DELETE`, and `RETURNING ... [AS alias]`
-- Multi-table `INNER JOIN`, `LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN`, and `FULL [OUTER] JOIN` with explicit qualified columns, left-to-right nullability propagation, and qualified `WHERE` parameter type inference across joined tables
-- CTEs (`WITH` and `WITH RECURSIVE`, chained CTEs, explicit CTE column lists, and `RETURNING` data-modifying CTEs) with scoped parameter inference across CTE bodies and outer queries
+- Expressions and aggregates: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `COALESCE`, `IFNULL`, `NULLIF`, `CAST(... AS ...)`, Postgres `::` casts, `EXISTS` / `NOT EXISTS`, and `CASE WHEN ... THEN ... [ELSE ...] END`
+- Compound queries: `UNION`, `UNION ALL`, `INTERSECT`, and `EXCEPT` with branch arity checking, type/nullability unification, and per-branch parameter inference
+- Multi-table `INNER JOIN`, `LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN`, and `FULL [OUTER] JOIN` with qualified columns, left-to-right nullability propagation, and qualified `WHERE` parameter type inference across joined tables
+- CTEs (`WITH` and `WITH RECURSIVE`, chained CTEs, compound CTEs, explicit CTE column lists, and `RETURNING` data-modifying CTEs) with scoped parameter inference across CTE bodies and outer queries
 - Complex DDL across Postgres, MySQL, and SQLite: composite `PRIMARY KEY`s, inline and table-level `UNIQUE` constraints, `CHECK` constraints, quoted identifiers (`"..."`, `` `...` ``, `[...]`), and complex `DEFAULT` / `GENERATED` expressions
 - Multi-file schemas (for example, `01_enums.sql` + `02_tables.sql`)
 
-`CROSS JOIN`, `NATURAL JOIN`, `USING (...)`, bare `OUTER JOIN`, `SELECT *` across multi-table joins, and unaliased joined column collisions are rejected with clear diagnostics rather than emitting invalid types.
+`CROSS JOIN`, `NATURAL JOIN`, `USING (...)`, bare `OUTER JOIN`, `SELECT *` across multi-table joins, unaliased joined column collisions, unresolved tables, unknown columns, ambiguous unqualified join columns, and parameter gaps are rejected with clear diagnostics rather than emitting invalid types.
 
 ### Caching
 
@@ -364,9 +409,9 @@ sqlcx hashes your SQL files together with the active parser into `.sqlcx/ir.json
 
 | Parser | Features |
 |--------|----------|
-| `postgres` | `CREATE TYPE ... AS ENUM`, arrays (`TEXT[]`, `VARCHAR(255)[]`), `JSONB`, `UUID`, `SMALLSERIAL`/`SERIAL`/`BIGSERIAL`, `GENERATED` columns, composite PKs, `CHECK`/`UNIQUE`, quoted identifiers, `$1` params, `RETURNING`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs |
-| `mysql` | Inline `ENUM(...)`, `TINYINT(1)` booleans, `DATETIME`, `AUTO_INCREMENT`, `GENERATED ALWAYS AS`, table options (`ENGINE`/`CHARSET`), composite PKs, `UNIQUE KEY`/`CHECK`, backtick identifiers, `?` params, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs |
-| `sqlite` | Type affinity mapping, `DATETIME`, `AUTOINCREMENT`, `STRICT`/`WITHOUT ROWID`, composite PKs, `CHECK`/`UNIQUE`, `"..."`/`[...]` identifiers, `?` params, `RETURNING`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs |
+| `postgres` | `CREATE TYPE ... AS ENUM`, arrays (`TEXT[]`, `VARCHAR(255)[]`), `JSONB`, `UUID`, `SMALLSERIAL`/`SERIAL`/`BIGSERIAL`, `GENERATED` columns, composite PKs, `CHECK`/`UNIQUE`, quoted identifiers, `$1` params, `RETURNING`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`::`, `UNION`/`INTERSECT`/`EXCEPT`, query diagnostics |
+| `mysql` | Inline `ENUM(...)`, `TINYINT(1)` booleans, `DATETIME`, `AUTO_INCREMENT`, `GENERATED ALWAYS AS`, table options (`ENGINE`/`CHARSET`), composite PKs, `UNIQUE KEY`/`CHECK`, backtick identifiers, `?` params, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`CAST`, `UNION`/`INTERSECT`/`EXCEPT`, query diagnostics |
+| `sqlite` | Type affinity mapping, `DATETIME`, `AUTOINCREMENT`, `STRICT`/`WITHOUT ROWID`, composite PKs, `CHECK`/`UNIQUE`, `"..."`/`[...]` identifiers, `?` params, `RETURNING`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`CAST`, `UNION`/`INTERSECT`/`EXCEPT`, query diagnostics |
 
 ---
 
@@ -376,6 +421,8 @@ sqlcx hashes your SQL files together with the active parser into `.sqlcx/ir.json
 sqlcx generate              # Parse SQL and generate typed code for all targets
 sqlcx generate --dry-run    # Validate config, SQL, and planned outputs without writing files or cache
 sqlcx check                 # Offline validation of config, SQL, duplicate names, and target conflicts (zero disk writes)
+sqlcx inspect               # Offline summary of tables, enums, inferred query signatures, and targets
+sqlcx inspect --json        # Offline machine-readable JSON inspection report on stdout (zero disk writes)
 sqlcx init                  # Scaffold sql/ directory, migrations/, and sqlcx.toml
 sqlcx schema                # Emit JSON Schema for sqlcx.toml / sqlcx.json validation
 sqlcx migrate new <name>    # Create a new timestamped migration file
@@ -384,7 +431,9 @@ sqlcx migrate status        # Show pending, applied, and drifted migrations
 sqlcx --version             # Print CLI version
 ```
 
-Both `sqlcx check` and `sqlcx generate --dry-run` run completely offline with zero disk writes (neither generated files nor `.sqlcx/ir.json` are created or modified). They validate `sqlcx.toml`/`sqlcx.json`, schema and query files, missing `-- name:` annotations, duplicate table/enum/query names (including casing collisions), and overlapping output file paths across targets.
+`sqlcx check`, `sqlcx generate --dry-run`, and `sqlcx inspect [--json]` run completely offline with zero disk writes (neither generated files nor `.sqlcx/ir.json` are created or modified). They validate `sqlcx.toml`/`sqlcx.json`, schema and query files, missing `-- name:` annotations, SQL query diagnostics (`unresolved_table`, `unknown_column`, `ambiguous_column`, `parameter_gap`), duplicate table/enum/query names (including casing collisions), and overlapping output file paths across targets.
+
+`sqlcx inspect --json` prints deterministic camelCase JSON to stdout containing `parser`, `sqlDir`, `summary` (`tableCount`, `enumCount`, `queryCount`, `targetCount`, `generatedFileCount`), `tables`, `enums`, `queries` (each with `name`, `command`, `sourceFile`, `sql`, `params`, and inferred `returns`), and `targets` (each with `language`, `schema`, `driver`, `out`, `overrides`, and planned `files`).
 
 ---
 
@@ -490,7 +539,7 @@ sqlcx/
 ├── crates/
 │   ├── sqlcx-core/          # Core library (parser, IR, codegen, optional migrate)
 │   │   └── src/
-│   │       ├── parser/      # SQL parsers (postgres, mysql, sqlite, ddl, joins, cte)
+│   │       ├── parser/      # SQL parsers (postgres, mysql, sqlite, ddl, joins, cte, expr, compound, diagnostics)
 │   │       ├── generator/   # Language plugins (typescript, python, go, rust_lang)
 │   │       ├── migrate/     # Optional PostgreSQL migration runner
 │   │       ├── annotations.rs

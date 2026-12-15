@@ -26,6 +26,8 @@ pub enum QueryCommand {
     Exec,
     #[serde(rename = "execresult")]
     ExecResult,
+    #[serde(rename = "batchexec")]
+    BatchExec,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -215,6 +217,9 @@ mod tests {
 
         let many = serde_json::to_string(&QueryCommand::Many).unwrap();
         assert_eq!(many, r#""many""#);
+
+        let batch = serde_json::to_string(&QueryCommand::BatchExec).unwrap();
+        assert_eq!(batch, r#""batchexec""#);
     }
 
     #[test]

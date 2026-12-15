@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::error::Result;
 use crate::generator::keywords::{escape_rust_ident, escape_rust_param_ident};
 use crate::generator::rust_lang::common::{
-    param_type_with_overrides, row_field_type_with_overrides,
+    param_type_with_overrides, row_field_type_with_overrides, rust_type_with_overrides,
 };
 use crate::generator::{DriverGenerator, GeneratedFile};
 use crate::ir::{Overrides, QueryCommand, QueryDef, SqlcxIR};
@@ -58,6 +58,27 @@ fn generate_row_from_impl(query: &QueryDef) -> String {
     )
 }
 
+fn generate_batch_params_struct(query: &QueryDef, overrides: &Overrides) -> Option<String> {
+    if query.params.is_empty() {
+        return None;
+    }
+    let type_name = format!("{}Params", pascal_case(&query.name));
+    let fields: Vec<String> = query
+        .params
+        .iter()
+        .map(|p| {
+            let field_name = escape_rust_ident(&p.name);
+            let field_type = rust_type_with_overrides(&p.sql_type, overrides);
+            format!("    pub {field_name}: {field_type},")
+        })
+        .collect();
+    Some(format!(
+        "#[derive(Debug, Clone)]\npub struct {} {{\n{}\n}}",
+        type_name,
+        fields.join("\n")
+    ))
+}
+
 fn generate_query_function(query: &QueryDef, overrides: &Overrides) -> String {
     let raw_fn_name = snake_case(&query.name);
     let fn_name = escape_rust_ident(&raw_fn_name);
@@ -74,6 +95,34 @@ fn generate_query_function(query: &QueryDef, overrides: &Overrides) -> String {
     if !row_struct.is_empty() {
         parts.push(row_struct);
         parts.push(generate_row_from_impl(query));
+    }
+
+    if query.command == QueryCommand::BatchExec {
+        let item_type = if let Some(params_struct) = generate_batch_params_struct(query, overrides)
+        {
+            parts.push(params_struct);
+            format!("{}Params", pascal_case(&query.name))
+        } else {
+            "()".to_string()
+        };
+        let batch_array = if query.params.is_empty() {
+            "&[]".to_string()
+        } else {
+            let args: Vec<String> = query
+                .params
+                .iter()
+                .map(|p| format!("&item.{}", escape_rust_ident(&p.name)))
+                .collect();
+            format!("&[{}]", args.join(", "))
+        };
+        let loop_var = if query.params.is_empty() { "_" } else { "item" };
+        let body = format!(
+            "    for {loop_var} in batch {{\n        client.execute({sql_const_name}, {batch_array}).await?;\n    }}\n    Ok(())"
+        );
+        parts.push(format!(
+            "pub async fn {fn_name}(client: &tokio_postgres::Client, batch: &[{item_type}]) -> std::result::Result<(), tokio_postgres::Error> {{\n{body}\n}}"
+        ));
+        return parts.join("\n\n");
     }
 
     let mut params_sig = String::from("client: &tokio_postgres::Client");
@@ -135,6 +184,7 @@ fn generate_query_function(query: &QueryDef, overrides: &Overrides) -> String {
                 sql_const_name, params_array
             ),
         ),
+        QueryCommand::BatchExec => unreachable!("handled above"),
     };
 
     parts.push(format!(

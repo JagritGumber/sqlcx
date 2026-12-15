@@ -3,6 +3,7 @@
 
 use crate::error::Result;
 use crate::generator::keywords::escape_python_ident;
+use crate::generator::placeholders::rewrite_named_psycopg;
 use crate::generator::python::common::{
     PyBodyCtx, PyDriverShape, PyTypeMap, generate_driver_files,
 };
@@ -14,39 +15,7 @@ pub struct PsycopgGenerator;
 impl PyTypeMap for PsycopgGenerator {}
 
 fn rewrite_named(sql: &str, params: &[ParamDef]) -> String {
-    let mut result = String::with_capacity(sql.len());
-    let mut chars = sql.chars().peekable();
-    let mut in_string = false;
-    while let Some(c) = chars.next() {
-        if c == '\'' {
-            if in_string && chars.peek() == Some(&'\'') {
-                result.push(c);
-                result.push(chars.next().unwrap());
-                continue;
-            }
-            in_string = !in_string;
-            result.push(c);
-            continue;
-        }
-        if c == '%' {
-            result.push_str("%%");
-        } else if !in_string && c == '$' && chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-            let mut num_str = String::new();
-            while chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-                num_str.push(chars.next().unwrap());
-            }
-            let idx: u32 = num_str.parse().unwrap_or(0);
-            let name = params
-                .iter()
-                .find(|p| p.index == idx)
-                .map(|p| p.name.as_str())
-                .unwrap_or("unknown");
-            result.push_str(&format!("%({name})s"));
-        } else {
-            result.push(c);
-        }
-    }
-    result
+    rewrite_named_psycopg(sql, params)
 }
 
 impl PyDriverShape for PsycopgGenerator {
@@ -92,6 +61,12 @@ impl PyDriverShape for PsycopgGenerator {
             QueryCommand::ExecResult => (
                 "int".to_string(),
                 format!("    cur = conn.execute({sc}, {pa})\n    return cur.rowcount"),
+            ),
+            QueryCommand::BatchExec => (
+                "None".to_string(),
+                format!(
+                    "    with conn.cursor() as cur:\n        cur.executemany({sc}, [{pa} for params in batch])"
+                ),
             ),
         }
     }

@@ -62,6 +62,12 @@ impl TsDriverShape for BetterSqlite3Generator {
                     "  const result = db.prepare({sc}).run({vs});\n  return {{ changes: result.changes }};"
                 ),
             ),
+            QueryCommand::BatchExec => (
+                "void".to_string(),
+                format!(
+                    "  const stmt = db.prepare({sc});\n  for (const params of batch) {{\n    stmt.run({vs});\n  }}"
+                ),
+            ),
         }
     }
 }

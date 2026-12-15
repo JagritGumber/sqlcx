@@ -12,7 +12,7 @@ use crate::generator::keywords::escape_python_ident;
 use crate::generator::python::common::{
     PyTypeMap, escape_sql, generate_params_class, generate_row_class,
 };
-use crate::ir::{ColumnDef, QueryCommand, QueryDef, SqlcxIR};
+use crate::ir::{ColumnDef, ParamDef, QueryCommand, QueryDef, SqlcxIR};
 use crate::utils::{pascal_case, snake_case};
 
 pub struct PyBodyCtx<'a> {
@@ -20,6 +20,7 @@ pub struct PyBodyCtx<'a> {
     pub row_type: &'a str,
     pub params_arg: &'a str,
     pub command: QueryCommand,
+    pub params: &'a [ParamDef],
     pub returns: &'a [ColumnDef],
 }
 
@@ -43,7 +44,13 @@ pub fn generate_query_function<D: PyDriverShape + ?Sized>(driver: &D, query: &Qu
     let rewritten_sql = driver.rewrite_sql(query);
     let sql_const_name = format!("{}_SQL", raw_fn_name.to_uppercase());
     let sql_const = format!("{sql_const_name} = \"{}\"", escape_sql(&rewritten_sql));
-    let params_sig = if has_params {
+    let params_sig = if query.command == QueryCommand::BatchExec {
+        if has_params {
+            format!(", batch: list[{params_type_name}]")
+        } else {
+            ", batch: list[None]".to_string()
+        }
+    } else if has_params {
         format!(", params: {params_type_name}")
     } else {
         String::new()
@@ -55,6 +62,7 @@ pub fn generate_query_function<D: PyDriverShape + ?Sized>(driver: &D, query: &Qu
         row_type: &row_type_name,
         params_arg: &params_arg,
         command: query.command,
+        params: &query.params,
         returns: &query.returns,
     };
     let (return_type, body) = driver.render_body(&ctx);

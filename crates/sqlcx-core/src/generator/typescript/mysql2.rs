@@ -59,6 +59,12 @@ impl TsDriverShape for Mysql2Generator {
                     "  const [result] = await pool.execute<ResultSetHeader>({sc}, {va});\n  return {{ rowsAffected: result.affectedRows }};"
                 ),
             ),
+            QueryCommand::BatchExec => (
+                "Promise<void>".to_string(),
+                format!(
+                    "  for (const params of batch) {{\n    await pool.execute<ResultSetHeader>({sc}, {va});\n  }}"
+                ),
+            ),
         }
     }
 }

@@ -6,8 +6,9 @@ use std::path::Path;
 
 use crate::error::Result;
 use crate::generator::go::common::{
-    escape_sql, func_params_with_overrides, generate_result_struct,
-    generate_row_struct_with_overrides, query_args, scan_fields, sql_const_name,
+    batch_item_args, escape_sql, func_params_with_overrides, generate_batch_params_struct,
+    generate_result_struct, generate_row_struct_with_overrides, query_args, scan_fields,
+    sql_const_name,
 };
 use crate::generator::{DriverGenerator, GeneratedFile};
 use crate::ir::{ColumnDef, Overrides, QueryCommand, QueryDef, SqlcxIR};
@@ -123,6 +124,27 @@ fn generate_query_function(query: &QueryDef, overrides: &Overrides) -> String {
 \t}}
 \treturn &{}{{RowsAffected: tag.RowsAffected()}}, nil\n}}",
                 func_name, params, result_type, const_name, args, result_type,
+            ));
+        }
+        QueryCommand::BatchExec => {
+            let item_type =
+                if let Some(params_struct) = generate_batch_params_struct(query, overrides) {
+                    parts.push(params_struct);
+                    format!("{}Params", pascal_case(&query.name))
+                } else {
+                    "struct{}".to_string()
+                };
+            let item_args = batch_item_args(query, &[]);
+            let loop_var = if query.params.is_empty() { "_" } else { "item" };
+            parts.push(format!(
+                "func (q *Queries) {}(ctx context.Context, batch []{}) error {{\n\
+                \tfor _, {} := range batch {{\n\
+                \t\tif _, err := q.db.Exec(ctx, {}{}); err != nil {{\n\
+                \t\t\treturn err\n\
+                \t\t}}\n\
+                \t}}\n\
+                \treturn nil\n}}",
+                func_name, item_type, loop_var, const_name, item_args,
             ));
         }
     }

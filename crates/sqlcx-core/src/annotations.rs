@@ -32,8 +32,9 @@ impl Annotations {
 
 // ── Regex patterns ────────────────────────────────────────────────────────────
 
-static HEADER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"--\s*name:\s*(\w+)\s+:(one|many|exec(?:result)?)").unwrap());
+static HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"--\s*name:\s*(\w+)\s+:(one|many|execresult|exec|batchexec)").unwrap()
+});
 
 static PARAM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"--\s*@param\s+\$(\d+)\s+(\w+)").unwrap());
@@ -303,6 +304,7 @@ pub fn extract_annotations(sql: &str) -> (String, Annotations) {
                 "one" => QueryCommand::One,
                 "many" => QueryCommand::Many,
                 "execresult" => QueryCommand::ExecResult,
+                "batchexec" => QueryCommand::BatchExec,
                 _ => QueryCommand::Exec,
             };
             annotations.query_header = Some(QueryHeader { name, command });
@@ -435,6 +437,14 @@ mod tests {
         let sql = "-- name: UpdateUser :execresult\nUPDATE users SET name = $1 WHERE id = $2;";
         let (_, ann) = extract_annotations(sql);
         assert_eq!(ann.query_header.unwrap().command, QueryCommand::ExecResult);
+    }
+
+    #[test]
+    fn query_command_batchexec() {
+        let sql =
+            "-- name: BulkInsertUsers :batchexec\nINSERT INTO users (name, email) VALUES ($1, $2);";
+        let (_, ann) = extract_annotations(sql);
+        assert_eq!(ann.query_header.unwrap().command, QueryCommand::BatchExec);
     }
 
     #[test]

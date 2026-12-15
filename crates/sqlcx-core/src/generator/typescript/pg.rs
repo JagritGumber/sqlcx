@@ -50,6 +50,12 @@ impl TsDriverShape for PgGenerator {
                     "  const result = await pool.query({sc}, {va});\n  return {{ rowsAffected: result.rowCount ?? 0 }};"
                 ),
             ),
+            QueryCommand::BatchExec => (
+                "Promise<void>".to_string(),
+                format!(
+                    "  for (const params of batch) {{\n    await pool.query({sc}, {va});\n  }}"
+                ),
+            ),
         }
     }
 }

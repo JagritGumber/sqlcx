@@ -55,8 +55,9 @@ pub(crate) fn strip_ident_quotes(s: &str) -> &str {
 
 // ── Shared regex for split_query_blocks ──────────────────────────────────────
 
-static QUERY_HEADER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"--\s*name:\s*(\w+)\s+:(one|many|execresult|exec)").unwrap());
+static QUERY_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"--\s*name:\s*(\w+)\s+:(one|many|execresult|exec|batchexec)").unwrap()
+});
 
 static INSERT_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -557,6 +558,7 @@ pub(crate) fn split_query_blocks(sql: &str) -> Vec<QueryBlock> {
                 "one" => QueryCommand::One,
                 "many" => QueryCommand::Many,
                 "execresult" => QueryCommand::ExecResult,
+                "batchexec" => QueryCommand::BatchExec,
                 _ => QueryCommand::Exec,
             };
 

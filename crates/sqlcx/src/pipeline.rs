@@ -123,6 +123,7 @@ impl InspectReport {
                     QueryCommand::Many => ":many",
                     QueryCommand::Exec => ":exec",
                     QueryCommand::ExecResult => ":execresult",
+                    QueryCommand::BatchExec => ":batchexec",
                 };
                 let params: Vec<String> = q
                     .params

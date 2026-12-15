@@ -4,8 +4,9 @@ use crate::error::Result;
 use crate::generator::keywords::{
     escape_rust_ident, escape_rust_param_ident, rust_ident_needs_rename,
 };
+use crate::generator::placeholders::{PositionalPlaceholderStyle, rewrite_positional_placeholders};
 use crate::generator::rust_lang::common::{
-    param_type_with_overrides, row_field_type_with_overrides,
+    param_type_with_overrides, row_field_type_with_overrides, rust_type_with_overrides,
 };
 use crate::generator::{DriverGenerator, GeneratedFile};
 use crate::ir::{Overrides, QueryCommand, QueryDef, SqlcxIR};
@@ -44,39 +45,7 @@ impl SqlxBackend {
         match self {
             SqlxBackend::Postgres => (sql.to_string(), Vec::new()),
             SqlxBackend::MySql | SqlxBackend::Sqlite => {
-                let mut out = String::with_capacity(sql.len());
-                let mut indices = Vec::new();
-                let mut chars = sql.chars().peekable();
-                // Track whether we're currently inside a single-quoted SQL string
-                // literal. `$N` inside a string is just literal text — don't rewrite.
-                // SQL escapes single quotes by doubling (`''`), so consecutive quotes
-                // stay inside the string.
-                let mut in_string = false;
-                while let Some(c) = chars.next() {
-                    if c == '\'' {
-                        if in_string && chars.peek() == Some(&'\'') {
-                            // Escaped quote `''` — consume both, stay in string.
-                            out.push(c);
-                            out.push(chars.next().unwrap());
-                            continue;
-                        }
-                        in_string = !in_string;
-                        out.push(c);
-                        continue;
-                    }
-                    if !in_string && c == '$' && chars.peek().is_some_and(|ch| ch.is_ascii_digit())
-                    {
-                        let mut num = String::new();
-                        while chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-                            num.push(chars.next().unwrap());
-                        }
-                        indices.push(num.parse::<u32>().unwrap_or(0));
-                        out.push('?');
-                    } else {
-                        out.push(c);
-                    }
-                }
-                (out, indices)
+                rewrite_positional_placeholders(sql, PositionalPlaceholderStyle::QuestionMark)
             }
         }
     }
@@ -152,6 +121,27 @@ fn generate_result_struct(query: &QueryDef) -> String {
     )
 }
 
+fn generate_batch_params_struct(query: &QueryDef, overrides: &Overrides) -> Option<String> {
+    if query.params.is_empty() {
+        return None;
+    }
+    let type_name = format!("{}Params", pascal_case(&query.name));
+    let fields: Vec<String> = query
+        .params
+        .iter()
+        .map(|p| {
+            let field_name = escape_rust_ident(&p.name);
+            let field_type = rust_type_with_overrides(&p.sql_type, overrides);
+            format!("    pub {field_name}: {field_type},")
+        })
+        .collect();
+    Some(format!(
+        "#[derive(Debug, Clone)]\npub struct {} {{\n{}\n}}",
+        type_name,
+        fields.join("\n")
+    ))
+}
+
 fn generate_query_function(
     backend: SqlxBackend,
     query: &QueryDef,
@@ -179,6 +169,46 @@ fn generate_query_function(
     // Result struct (for :execresult)
     if query.command == QueryCommand::ExecResult {
         parts.push(generate_result_struct(query));
+    }
+
+    // Batch exec path
+    if query.command == QueryCommand::BatchExec {
+        let item_type = if let Some(params_struct) = generate_batch_params_struct(query, overrides)
+        {
+            parts.push(params_struct);
+            format!("{}Params", pascal_case(&query.name))
+        } else {
+            "()".to_string()
+        };
+        let batch_binds: String = if occurrence_indices.is_empty() {
+            query
+                .params
+                .iter()
+                .map(|p| format!("\n            .bind(&item.{})", escape_rust_ident(&p.name)))
+                .collect()
+        } else {
+            occurrence_indices
+                .iter()
+                .map(|idx| {
+                    let field_name = query
+                        .params
+                        .iter()
+                        .find(|p| p.index == *idx)
+                        .map(|p| escape_rust_ident(&p.name))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    format!("\n            .bind(&item.{field_name})")
+                })
+                .collect()
+        };
+        let loop_var = if query.params.is_empty() { "_" } else { "item" };
+        let body = format!(
+            "    for {loop_var} in batch {{\n        sqlx::query({sql_const_name}){batch_binds}\n            .execute(pool)\n            .await?;\n    }}\n    Ok(())"
+        );
+        parts.push(format!(
+            "pub async fn {fn_name}(pool: &{}, batch: &[{item_type}]) -> Result<(), sqlx::Error> {{\n{body}\n}}",
+            backend.pool_type()
+        ));
+        return parts.join("\n\n");
     }
 
     // Function params: pool type depends on backend.
@@ -293,6 +323,7 @@ fn generate_query_function(
                 ),
             )
         }
+        QueryCommand::BatchExec => unreachable!("handled above"),
     };
 
     parts.push(format!(

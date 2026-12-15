@@ -4,6 +4,7 @@
 
 use crate::error::Result;
 use crate::generator::keywords::escape_python_ident;
+use crate::generator::placeholders::{PositionalPlaceholderStyle, rewrite_positional_placeholders};
 use crate::generator::python::common::{
     PyBodyCtx, PyDriverShape, PyTypeMap, generate_driver_files,
 };
@@ -14,44 +15,8 @@ pub struct MysqlConnectorGenerator;
 
 impl PyTypeMap for MysqlConnectorGenerator {}
 
-/// Rewrite placeholders to mysql-connector's `%s` positional form, escape
-/// literal `%` to `%%`, and return the param indices in occurrence order.
-/// Accepts Postgres-style `$N` (stored by the PG parser) and native `?`
-/// (stored by the MySQL/SQLite parsers) — for `?` the occurrence index is
-/// the 1-based count, matching the MySQL parser's `extract_param_indices`.
 fn rewrite_mysql(sql: &str) -> (String, Vec<u32>) {
-    let mut result = String::with_capacity(sql.len());
-    let mut indices = Vec::new();
-    let mut chars = sql.chars().peekable();
-    let mut in_string = false;
-    while let Some(c) = chars.next() {
-        if c == '\'' {
-            if in_string && chars.peek() == Some(&'\'') {
-                result.push(c);
-                result.push(chars.next().unwrap());
-                continue;
-            }
-            in_string = !in_string;
-            result.push(c);
-            continue;
-        }
-        if c == '%' {
-            result.push_str("%%");
-        } else if !in_string && c == '$' && chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-            let mut num_str = String::new();
-            while chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-                num_str.push(chars.next().unwrap());
-            }
-            result.push_str("%s");
-            indices.push(num_str.parse::<u32>().unwrap_or(0));
-        } else if !in_string && c == '?' {
-            result.push_str("%s");
-            indices.push(indices.len() as u32 + 1);
-        } else {
-            result.push(c);
-        }
-    }
-    (result, indices)
+    rewrite_positional_placeholders(sql, PositionalPlaceholderStyle::PercentS)
 }
 
 impl PyDriverShape for MysqlConnectorGenerator {
@@ -111,6 +76,12 @@ impl PyDriverShape for MysqlConnectorGenerator {
                 "int".to_string(),
                 format!(
                     "    cur = conn.cursor()\n    try:\n        cur.execute({sc}, {pa})\n        return cur.rowcount\n    finally:\n        cur.close()"
+                ),
+            ),
+            QueryCommand::BatchExec => (
+                "None".to_string(),
+                format!(
+                    "    cur = conn.cursor()\n    try:\n        cur.executemany({sc}, [{pa} for params in batch])\n    finally:\n        cur.close()"
                 ),
             ),
         }

@@ -52,6 +52,66 @@ pub fn generate_result_struct(query: &QueryDef) -> String {
     format!("type {} struct {{\n\tRowsAffected int64\n}}", type_name)
 }
 
+/// Generate a params struct for :batchexec queries.
+pub fn generate_batch_params_struct(query: &QueryDef, overrides: &Overrides) -> Option<String> {
+    if query.params.is_empty() {
+        return None;
+    }
+    let type_name = format!("{}Params", pascal_case(&query.name));
+    let fields: Vec<String> = query
+        .params
+        .iter()
+        .map(|p| {
+            let field_name = escape_go_exported_ident(&pascal_case(&p.name));
+            let col = ColumnDef {
+                name: p.name.clone(),
+                alias: None,
+                source_table: None,
+                sql_type: p.sql_type.clone(),
+                nullable: false,
+                has_default: false,
+            };
+            let field_type = param_go_type(&col, overrides);
+            format!(
+                "\t{} {} `db:\"{}\" json:\"{}\"`",
+                field_name, field_type, p.name, p.name
+            )
+        })
+        .collect();
+    Some(format!(
+        "type {} struct {{\n{}\n}}",
+        type_name,
+        fields.join("\n")
+    ))
+}
+
+/// Generate batch item field args (`item.Name, item.Email`) for :batchexec queries.
+pub fn batch_item_args(query: &QueryDef, occurrence_indices: &[u32]) -> String {
+    if query.params.is_empty() {
+        return String::new();
+    }
+    let args: Vec<String> = if occurrence_indices.is_empty() {
+        query
+            .params
+            .iter()
+            .map(|p| format!("item.{}", escape_go_exported_ident(&pascal_case(&p.name))))
+            .collect()
+    } else {
+        occurrence_indices
+            .iter()
+            .map(|idx| {
+                query
+                    .params
+                    .iter()
+                    .find(|p| p.index == *idx)
+                    .map(|p| format!("item.{}", escape_go_exported_ident(&pascal_case(&p.name))))
+                    .unwrap_or_else(|| "nil".to_string())
+            })
+            .collect()
+    };
+    format!(", {}", args.join(", "))
+}
+
 /// Generate scan fields (&i.FieldName) for a row.
 pub fn scan_fields(columns: &[ColumnDef]) -> String {
     columns

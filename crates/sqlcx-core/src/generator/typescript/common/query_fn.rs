@@ -54,7 +54,13 @@ pub fn generate_query_function<D: TsDriverShape + ?Sized>(driver: &D, query: &Qu
         "export const {sql_const_name} = {};",
         json_stringify(&rewritten_sql)
     );
-    let params_sig = if has_params {
+    let params_sig = if query.command == QueryCommand::BatchExec {
+        if has_params {
+            format!(", batch: readonly {params_type_name}[]")
+        } else {
+            ", batch: readonly Record<string, never>[]".to_string()
+        }
+    } else if has_params {
         format!(", params: {params_type_name}")
     } else {
         String::new()

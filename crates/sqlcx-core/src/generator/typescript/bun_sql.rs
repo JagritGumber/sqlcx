@@ -48,6 +48,12 @@ impl TsDriverShape for BunSqlGenerator {
                     "  const result = await sql.unsafe({sc}, {va});\n  return {{ rowsAffected: result.count }};"
                 ),
             ),
+            QueryCommand::BatchExec => (
+                "Promise<void>".to_string(),
+                format!(
+                    "  for (const params of batch) {{\n    await sql.unsafe({sc}, {va});\n  }}"
+                ),
+            ),
         }
     }
 }

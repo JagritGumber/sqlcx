@@ -5,6 +5,7 @@
 
 use crate::error::Result;
 use crate::generator::keywords::escape_python_ident;
+use crate::generator::placeholders::{PositionalPlaceholderStyle, rewrite_positional_placeholders};
 use crate::generator::python::common::{
     PyBodyCtx, PyDriverShape, PyTypeMap, generate_driver_files,
 };
@@ -25,42 +26,8 @@ impl PyTypeMap for Sqlite3Generator {
     }
 }
 
-/// Normalize placeholders to sqlite3's `?` positional form and return the
-/// param indices in occurrence order. Accepts Postgres-style `$N` (stored
-/// by the PG parser) and native `?` (stored by the SQLite/MySQL parsers) —
-/// for `?` the occurrence index is the 1-based count, matching the parser's
-/// `extract_param_indices`.
 fn rewrite_qmark(sql: &str) -> (String, Vec<u32>) {
-    let mut result = String::with_capacity(sql.len());
-    let mut indices = Vec::new();
-    let mut chars = sql.chars().peekable();
-    let mut in_string = false;
-    while let Some(c) = chars.next() {
-        if c == '\'' {
-            if in_string && chars.peek() == Some(&'\'') {
-                result.push(c);
-                result.push(chars.next().unwrap());
-                continue;
-            }
-            in_string = !in_string;
-            result.push(c);
-            continue;
-        }
-        if !in_string && c == '$' && chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-            let mut num_str = String::new();
-            while chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-                num_str.push(chars.next().unwrap());
-            }
-            result.push('?');
-            indices.push(num_str.parse::<u32>().unwrap_or(0));
-        } else if !in_string && c == '?' {
-            result.push('?');
-            indices.push(indices.len() as u32 + 1);
-        } else {
-            result.push(c);
-        }
-    }
-    (result, indices)
+    rewrite_positional_placeholders(sql, PositionalPlaceholderStyle::QuestionMark)
 }
 
 impl PyDriverShape for Sqlite3Generator {
@@ -114,6 +81,10 @@ impl PyDriverShape for Sqlite3Generator {
             QueryCommand::ExecResult => (
                 "int".to_string(),
                 format!("    cur = conn.execute({sc}, {pa})\n    return cur.rowcount"),
+            ),
+            QueryCommand::BatchExec => (
+                "None".to_string(),
+                format!("    conn.executemany({sc}, [{pa} for params in batch])"),
             ),
         }
     }

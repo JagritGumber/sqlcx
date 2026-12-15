@@ -6,10 +6,12 @@ use std::path::Path;
 
 use crate::error::Result;
 use crate::generator::go::common::{
-    escape_sql, func_params_with_overrides, generate_result_struct,
-    generate_row_struct_with_overrides, query_args, scan_fields, sql_const_name,
+    batch_item_args, escape_sql, func_params_with_overrides, generate_batch_params_struct,
+    generate_result_struct, generate_row_struct_with_overrides, query_args, scan_fields,
+    sql_const_name,
 };
 use crate::generator::keywords::escape_go_param_ident;
+use crate::generator::placeholders::{PositionalPlaceholderStyle, rewrite_positional_placeholders};
 use crate::generator::{DriverGenerator, GeneratedFile};
 use crate::ir::{ColumnDef, Overrides, QueryCommand, QueryDef, SqlcxIR};
 use crate::utils::pascal_case;
@@ -39,34 +41,7 @@ impl DatabaseSqlBackend {
         match self {
             DatabaseSqlBackend::Postgres => (sql.to_string(), Vec::new()),
             DatabaseSqlBackend::MySql | DatabaseSqlBackend::Sqlite => {
-                let mut out = String::with_capacity(sql.len());
-                let mut indices = Vec::new();
-                let mut chars = sql.chars().peekable();
-                let mut in_string = false;
-                while let Some(c) = chars.next() {
-                    if c == '\'' {
-                        if in_string && chars.peek() == Some(&'\'') {
-                            out.push(c);
-                            out.push(chars.next().unwrap());
-                            continue;
-                        }
-                        in_string = !in_string;
-                        out.push(c);
-                        continue;
-                    }
-                    if !in_string && c == '$' && chars.peek().is_some_and(|ch| ch.is_ascii_digit())
-                    {
-                        let mut num = String::new();
-                        while chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-                            num.push(chars.next().unwrap());
-                        }
-                        indices.push(num.parse::<u32>().unwrap_or(0));
-                        out.push('?');
-                    } else {
-                        out.push(c);
-                    }
-                }
-                (out, indices)
+                rewrite_positional_placeholders(sql, PositionalPlaceholderStyle::QuestionMark)
             }
         }
     }
@@ -245,6 +220,27 @@ fn generate_query_function(
 \t}}
 \treturn &{}{{RowsAffected: affected}}, nil\n}}",
                 func_name, params, result_type, const_name, args, result_type,
+            ));
+        }
+        QueryCommand::BatchExec => {
+            let item_type =
+                if let Some(params_struct) = generate_batch_params_struct(query, overrides) {
+                    parts.push(params_struct);
+                    format!("{}Params", pascal_case(&query.name))
+                } else {
+                    "struct{}".to_string()
+                };
+            let item_args = batch_item_args(query, &occurrence_indices);
+            let loop_var = if query.params.is_empty() { "_" } else { "item" };
+            parts.push(format!(
+                "func (q *Queries) {}(ctx context.Context, batch []{}) error {{\n\
+                \tfor _, {} := range batch {{\n\
+                \t\tif _, err := q.db.ExecContext(ctx, {}{}); err != nil {{\n\
+                \t\t\treturn err\n\
+                \t\t}}\n\
+                \t}}\n\
+                \treturn nil\n}}",
+                func_name, item_type, loop_var, const_name, item_args,
             ));
         }
     }

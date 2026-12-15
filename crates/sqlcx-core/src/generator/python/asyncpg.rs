@@ -87,6 +87,23 @@ impl PyDriverShape for AsyncpgGenerator {
                     "    result = await conn.execute({sc}{pa})\n    return int(result.split()[-1])"
                 ),
             ),
+            QueryCommand::BatchExec => {
+                let tuple_args = if ctx.params.is_empty() {
+                    "()".to_string()
+                } else {
+                    let fields: Vec<String> = ctx
+                        .params
+                        .iter()
+                        .map(|p| format!("params.{}", escape_python_ident(&p.name)))
+                        .collect();
+                    let trailing = if fields.len() == 1 { "," } else { "" };
+                    format!("({}{trailing})", fields.join(", "))
+                };
+                (
+                    "None".to_string(),
+                    format!("    await conn.executemany({sc}, [{tuple_args} for params in batch])"),
+                )
+            }
         }
     }
 }

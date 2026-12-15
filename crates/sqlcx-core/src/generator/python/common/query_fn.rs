@@ -8,10 +8,11 @@ use std::path::Path;
 
 use crate::error::Result;
 use crate::generator::GeneratedFile;
+use crate::generator::keywords::escape_python_ident;
 use crate::generator::python::common::{
     PyTypeMap, escape_sql, generate_params_class, generate_row_class,
 };
-use crate::ir::{QueryCommand, QueryDef, SqlcxIR};
+use crate::ir::{ColumnDef, QueryCommand, QueryDef, SqlcxIR};
 use crate::utils::{pascal_case, snake_case};
 
 pub struct PyBodyCtx<'a> {
@@ -19,6 +20,7 @@ pub struct PyBodyCtx<'a> {
     pub row_type: &'a str,
     pub params_arg: &'a str,
     pub command: QueryCommand,
+    pub returns: &'a [ColumnDef],
 }
 
 pub trait PyDriverShape: PyTypeMap {
@@ -32,13 +34,14 @@ pub trait PyDriverShape: PyTypeMap {
 }
 
 pub fn generate_query_function<D: PyDriverShape + ?Sized>(driver: &D, query: &QueryDef) -> String {
-    let fn_name = snake_case(&query.name);
+    let raw_fn_name = snake_case(&query.name);
+    let fn_name = escape_python_ident(&raw_fn_name);
     let row_class = generate_row_class(driver, query);
     let params_class = generate_params_class(driver, query);
     let has_params = !query.params.is_empty();
     let params_type_name = format!("{}Params", pascal_case(&query.name));
     let rewritten_sql = driver.rewrite_sql(query);
-    let sql_const_name = format!("{}_SQL", fn_name.to_uppercase());
+    let sql_const_name = format!("{}_SQL", raw_fn_name.to_uppercase());
     let sql_const = format!("{sql_const_name} = \"{}\"", escape_sql(&rewritten_sql));
     let params_sig = if has_params {
         format!(", params: {params_type_name}")
@@ -52,6 +55,7 @@ pub fn generate_query_function<D: PyDriverShape + ?Sized>(driver: &D, query: &Qu
         row_type: &row_type_name,
         params_arg: &params_arg,
         command: query.command,
+        returns: &query.returns,
     };
     let (return_type, body) = driver.render_body(&ctx);
     let def_kw = if driver.is_async() {

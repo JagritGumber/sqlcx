@@ -5,6 +5,7 @@
 // query-function bodies stay per-driver.
 
 use crate::generator::go::structs::{go_base_type_with_overrides, go_column_type_with_overrides};
+use crate::generator::keywords::{escape_go_exported_ident, escape_go_param_ident};
 use crate::ir::{ColumnDef, Overrides, QueryDef};
 use crate::utils::pascal_case;
 
@@ -26,7 +27,8 @@ pub fn generate_row_struct_with_overrides(
         .returns
         .iter()
         .map(|col| {
-            let field_name = pascal_case(col.alias.as_deref().unwrap_or(&col.name));
+            let field_name =
+                escape_go_exported_ident(&pascal_case(col.alias.as_deref().unwrap_or(&col.name)));
             let field_type = go_column_type_with_overrides(col, overrides);
             format!(
                 "\t{} {} `db:\"{}\" json:\"{}\"`",
@@ -55,7 +57,8 @@ pub fn scan_fields(columns: &[ColumnDef]) -> String {
     columns
         .iter()
         .map(|col| {
-            let field_name = pascal_case(col.alias.as_deref().unwrap_or(&col.name));
+            let field_name =
+                escape_go_exported_ident(&pascal_case(col.alias.as_deref().unwrap_or(&col.name)));
             format!("&i.{}", field_name)
         })
         .collect::<Vec<_>>()
@@ -84,7 +87,11 @@ pub fn func_params_with_overrides(query: &QueryDef, overrides: &Overrides) -> St
                 nullable: false,
                 has_default: false,
             };
-            format!("{} {}", p.name, param_go_type(&col, overrides))
+            format!(
+                "{} {}",
+                escape_go_param_ident(&p.name),
+                param_go_type(&col, overrides)
+            )
         })
         .collect();
     format!("ctx context.Context, {}", params.join(", "))
@@ -95,7 +102,11 @@ pub fn query_args(query: &QueryDef) -> String {
     if query.params.is_empty() {
         return String::new();
     }
-    let args: Vec<String> = query.params.iter().map(|p| p.name.clone()).collect();
+    let args: Vec<String> = query
+        .params
+        .iter()
+        .map(|p| escape_go_param_ident(&p.name))
+        .collect();
     format!(", {}", args.join(", "))
 }
 

@@ -1,4 +1,5 @@
 use crate::error::Result;
+use crate::generator::keywords::{escape_python_ident, escape_python_type_ident};
 use crate::generator::{GeneratedFile, SchemaGenerator};
 use crate::ir::{ColumnDef, EnumDef, JsonShape, Overrides, SqlType, SqlTypeCategory, SqlcxIR};
 use crate::utils::{escape_string, pascal_case};
@@ -96,29 +97,63 @@ fn python_type(sql_type: &SqlType, overrides: &Overrides) -> String {
 
 fn select_field(col: &ColumnDef, overrides: &Overrides) -> String {
     let base = python_type(&col.sql_type, overrides);
-    let field_name = &col.name;
-    if col.nullable {
-        format!("    {}: {} | None", field_name, base)
+    let field_name = escape_python_ident(&col.name);
+    let needs_alias = field_name != col.name;
+    let ty = if col.nullable {
+        format!("{base} | None")
     } else {
-        format!("    {}: {}", field_name, base)
+        base
+    };
+    if needs_alias {
+        format!(
+            "    {field_name}: {ty} = Field(alias=\"{}\")",
+            escape_string(&col.name)
+        )
+    } else {
+        format!("    {field_name}: {ty}")
     }
 }
 
 fn insert_field(col: &ColumnDef, overrides: &Overrides) -> String {
     let base = python_type(&col.sql_type, overrides);
-    let field_name = &col.name;
+    let field_name = escape_python_ident(&col.name);
+    let needs_alias = field_name != col.name;
     if col.has_default || col.nullable {
-        format!("    {}: {} | None = None", field_name, base)
+        if needs_alias {
+            format!(
+                "    {field_name}: {base} | None = Field(default=None, alias=\"{}\")",
+                escape_string(&col.name)
+            )
+        } else {
+            format!("    {field_name}: {base} | None = None")
+        }
+    } else if needs_alias {
+        format!(
+            "    {field_name}: {base} = Field(alias=\"{}\")",
+            escape_string(&col.name)
+        )
     } else {
-        format!("    {}: {}", field_name, base)
+        format!("    {field_name}: {base}")
     }
+}
+
+fn table_has_escaped_field(table: &crate::ir::TableDef) -> bool {
+    table
+        .columns
+        .iter()
+        .any(|c| escape_python_ident(&c.name) != c.name)
 }
 
 // ── Import collection ─────────────────────────────────────────────────────────
 
 fn collect_imports(ir: &SqlcxIR, overrides: &Overrides) -> BTreeSet<String> {
     let mut imports = BTreeSet::new();
-    imports.insert("from pydantic import BaseModel, ConfigDict".to_string());
+    let needs_field = ir.tables.iter().any(table_has_escaped_field);
+    if needs_field {
+        imports.insert("from pydantic import BaseModel, ConfigDict, Field".to_string());
+    } else {
+        imports.insert("from pydantic import BaseModel, ConfigDict".to_string());
+    }
 
     let mut needs_datetime = false;
     let mut needs_time = false;
@@ -250,7 +285,7 @@ fn sanitize_variant(v: &str) -> String {
 }
 
 fn generate_enum(enum_def: &EnumDef) -> String {
-    let name = pascal_case(&enum_def.name);
+    let name = escape_python_type_ident(&pascal_case(&enum_def.name));
     let variants: Vec<String> = enum_def
         .values
         .iter()
@@ -269,9 +304,15 @@ fn generate_select_model(table: &crate::ir::TableDef, overrides: &Overrides) -> 
         .iter()
         .map(|col| select_field(col, overrides))
         .collect();
+    let config_line = if table_has_escaped_field(table) {
+        "    model_config = ConfigDict(from_attributes=True, populate_by_name=True)"
+    } else {
+        "    model_config = ConfigDict(from_attributes=True)"
+    };
     format!(
-        "class {}(BaseModel):\n    model_config = ConfigDict(from_attributes=True)\n\n{}",
+        "class {}(BaseModel):\n{}\n\n{}",
         name,
+        config_line,
         fields.join("\n")
     )
 }
@@ -295,9 +336,15 @@ fn generate_insert_model(table: &crate::ir::TableDef, overrides: &Overrides) -> 
     let mut fields = required;
     fields.extend(optional);
 
+    let config_line = if table_has_escaped_field(table) {
+        "    model_config = ConfigDict(from_attributes=True, populate_by_name=True)"
+    } else {
+        "    model_config = ConfigDict(from_attributes=True)"
+    };
     format!(
-        "class {}(BaseModel):\n    model_config = ConfigDict(from_attributes=True)\n\n{}",
+        "class {}(BaseModel):\n{}\n\n{}",
         name,
+        config_line,
         fields.join("\n")
     )
 }

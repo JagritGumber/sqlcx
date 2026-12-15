@@ -1,12 +1,15 @@
 use std::path::Path;
 
 use crate::error::Result;
+use crate::generator::keywords::{
+    escape_rust_ident, escape_rust_param_ident, rust_ident_needs_rename,
+};
 use crate::generator::rust_lang::common::{
     param_type_with_overrides, row_field_type_with_overrides,
 };
 use crate::generator::{DriverGenerator, GeneratedFile};
 use crate::ir::{Overrides, QueryCommand, QueryDef, SqlcxIR};
-use crate::utils::{pascal_case, snake_case};
+use crate::utils::{escape_string, pascal_case, snake_case};
 
 /// sqlx supports multiple database backends through a single API shape.
 /// We parameterize the Rust sqlx generator on which backend is targeted
@@ -120,12 +123,17 @@ fn generate_row_struct(query: &QueryDef, overrides: &Overrides) -> String {
         .returns
         .iter()
         .map(|col| {
-            let field_name = col.alias.as_deref().unwrap_or(&col.name);
-            format!(
-                "    pub {}: {},",
-                field_name,
-                row_field_type_with_overrides(col, overrides)
-            )
+            let raw_name = col.alias.as_deref().unwrap_or(&col.name);
+            let field_name = escape_rust_ident(raw_name);
+            let field_type = row_field_type_with_overrides(col, overrides);
+            if rust_ident_needs_rename(raw_name) {
+                let escaped_raw = escape_string(raw_name);
+                format!(
+                    "    #[sqlx(rename = \"{escaped_raw}\")]\n    pub {field_name}: {field_type},"
+                )
+            } else {
+                format!("    pub {field_name}: {field_type},")
+            }
         })
         .collect();
 
@@ -149,8 +157,9 @@ fn generate_query_function(
     query: &QueryDef,
     overrides: &Overrides,
 ) -> String {
-    let fn_name = snake_case(&query.name);
-    let sql_const_name = format!("{}_SQL", fn_name.to_uppercase());
+    let raw_fn_name = snake_case(&query.name);
+    let fn_name = escape_rust_ident(&raw_fn_name);
+    let sql_const_name = format!("{}_SQL", raw_fn_name.to_uppercase());
 
     let mut parts: Vec<String> = Vec::new();
 
@@ -175,8 +184,9 @@ fn generate_query_function(
     // Function params: pool type depends on backend.
     let mut params_sig = format!("pool: &{}", backend.pool_type());
     for p in &query.params {
+        let pname = escape_rust_param_ident(&p.name, "pool");
         let ptype = param_type_with_overrides(&p.sql_type, overrides);
-        params_sig.push_str(&format!(", {}: {}", p.name, ptype));
+        params_sig.push_str(&format!(", {pname}: {ptype}"));
     }
 
     // Bind calls. For Postgres, bind once per unique param (sqlx + Postgres
@@ -197,7 +207,12 @@ fn generate_query_function(
         query
             .params
             .iter()
-            .map(|p| format!("\n        .bind({})", p.name))
+            .map(|p| {
+                format!(
+                    "\n        .bind({})",
+                    escape_rust_param_ident(&p.name, "pool")
+                )
+            })
             .collect()
     } else {
         let reused: std::collections::HashSet<u32> = {
@@ -217,12 +232,12 @@ fn generate_query_function(
                     .params
                     .iter()
                     .find(|p| p.index == *idx)
-                    .map(|p| p.name.as_str())
-                    .unwrap_or("unknown");
+                    .map(|p| escape_rust_param_ident(&p.name, "pool"))
+                    .unwrap_or_else(|| "unknown".to_string());
                 let expr = if reused.contains(idx) {
                     format!("{param_name}.clone()")
                 } else {
-                    param_name.to_string()
+                    param_name
                 };
                 format!("\n        .bind({expr})")
             })

@@ -1,8 +1,11 @@
 use crate::error::Result;
+use crate::generator::keywords::{
+    escape_rust_ident, escape_rust_type_ident, rust_ident_needs_rename,
+};
 use crate::generator::rust_lang::common::rust_type_with_overrides;
 use crate::generator::{GeneratedFile, SchemaGenerator};
 use crate::ir::{ColumnDef, Overrides, SqlType, SqlcxIR};
-use crate::utils::pascal_case;
+use crate::utils::{escape_string, pascal_case};
 
 pub struct SerdeStructGenerator;
 
@@ -74,16 +77,21 @@ fn check_type_imports(
 // ── Struct generation ─────────────────────────────────────────────────────────
 
 fn generate_select_struct(table: &crate::ir::TableDef, overrides: &Overrides) -> String {
-    let name = pascal_case(&table.name);
+    let name = escape_rust_type_ident(&pascal_case(&table.name));
     let fields: Vec<String> = table
         .columns
         .iter()
         .map(|col| {
-            format!(
-                "    pub {}: {},",
-                col.name,
-                select_field_type(col, overrides)
-            )
+            let field_name = escape_rust_ident(&col.name);
+            let field_type = select_field_type(col, overrides);
+            if rust_ident_needs_rename(&col.name) {
+                let raw = escape_string(&col.name);
+                format!(
+                    "    #[serde(rename = \"{raw}\")]\n    #[sqlx(rename = \"{raw}\")]\n    pub {field_name}: {field_type},"
+                )
+            } else {
+                format!("    pub {field_name}: {field_type},")
+            }
         })
         .collect();
 
@@ -100,11 +108,14 @@ fn generate_insert_struct(table: &crate::ir::TableDef, overrides: &Overrides) ->
         .columns
         .iter()
         .map(|col| {
-            format!(
-                "    pub {}: {},",
-                col.name,
-                insert_field_type(col, overrides)
-            )
+            let field_name = escape_rust_ident(&col.name);
+            let field_type = insert_field_type(col, overrides);
+            if rust_ident_needs_rename(&col.name) {
+                let raw = escape_string(&col.name);
+                format!("    #[serde(rename = \"{raw}\")]\n    pub {field_name}: {field_type},")
+            } else {
+                format!("    pub {field_name}: {field_type},")
+            }
         })
         .collect();
 

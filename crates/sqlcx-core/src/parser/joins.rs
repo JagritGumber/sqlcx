@@ -21,7 +21,8 @@ use crate::error::{Result, SqlcxError};
 use crate::ir::{ColumnDef, EnumDef, TableDef};
 use crate::parser::expr::{ExprContext, SqlDialect, infer_select_expression};
 use crate::parser::{
-    make_unknown_column, mask_sql_string_literals, split_column_defs, strip_ident_quotes,
+    make_unknown_column, mask_sql_literals_and_quoted_idents, mask_sql_string_literals,
+    split_column_defs, strip_ident_quotes,
 };
 
 /// A table reference registered in an [`AliasMap`], along with whether
@@ -198,9 +199,10 @@ const FROM_TERMINATORS: &[&[u8]] = &[
 ];
 
 /// Find the byte span `(start, end)` of the outer `FROM` body at parenthesis depth 0
-/// on a string-masked SQL statement.
+/// on a string-masked SQL statement (ignoring quoted identifiers like `"from"`).
 fn find_outer_from_span(masked_sql: &str) -> Option<(usize, usize)> {
-    let bytes = masked_sql.as_bytes();
+    let scan_sql = mask_sql_literals_and_quoted_idents(masked_sql);
+    let bytes = scan_sql.as_bytes();
     let mut depth = 0i32;
     let mut from_body_start = None;
 
@@ -250,7 +252,7 @@ pub(crate) fn extract_outer_from_body(masked_sql: &str) -> Option<&str> {
 /// at parenthesis depth 0.
 pub(crate) fn extract_select_cols_part(sql: &str) -> Option<&str> {
     let head = SELECT_HEAD_RE.find(sql)?;
-    let masked = mask_sql_string_literals(sql);
+    let masked = mask_sql_literals_and_quoted_idents(sql);
     let bytes = masked.as_bytes();
     let mut depth = 0i32;
 

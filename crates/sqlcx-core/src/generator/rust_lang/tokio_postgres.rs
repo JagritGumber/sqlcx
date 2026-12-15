@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use crate::error::Result;
+use crate::generator::keywords::{escape_rust_ident, escape_rust_param_ident};
 use crate::generator::rust_lang::common::{
     param_type_with_overrides, row_field_type_with_overrides,
 };
@@ -21,7 +22,7 @@ fn generate_row_struct(query: &QueryDef, overrides: &Overrides) -> String {
         .returns
         .iter()
         .map(|col| {
-            let field_name = col.alias.as_deref().unwrap_or(&col.name);
+            let field_name = escape_rust_ident(col.alias.as_deref().unwrap_or(&col.name));
             format!(
                 "    pub {}: {},",
                 field_name,
@@ -46,7 +47,7 @@ fn generate_row_from_impl(query: &QueryDef) -> String {
         .iter()
         .enumerate()
         .map(|(i, col)| {
-            let field_name = col.alias.as_deref().unwrap_or(&col.name);
+            let field_name = escape_rust_ident(col.alias.as_deref().unwrap_or(&col.name));
             format!("            {}: row.get({}),", field_name, i)
         })
         .collect();
@@ -58,8 +59,9 @@ fn generate_row_from_impl(query: &QueryDef) -> String {
 }
 
 fn generate_query_function(query: &QueryDef, overrides: &Overrides) -> String {
-    let fn_name = snake_case(&query.name);
-    let sql_const_name = format!("{}_SQL", fn_name.to_uppercase());
+    let raw_fn_name = snake_case(&query.name);
+    let fn_name = escape_rust_ident(&raw_fn_name);
+    let sql_const_name = format!("{}_SQL", raw_fn_name.to_uppercase());
 
     let mut parts: Vec<String> = Vec::new();
 
@@ -76,8 +78,9 @@ fn generate_query_function(query: &QueryDef, overrides: &Overrides) -> String {
 
     let mut params_sig = String::from("client: &tokio_postgres::Client");
     for p in &query.params {
+        let pname = escape_rust_param_ident(&p.name, "client");
         let ptype = param_type_with_overrides(&p.sql_type, overrides);
-        params_sig.push_str(&format!(", {}: {}", p.name, ptype));
+        params_sig.push_str(&format!(", {pname}: {ptype}"));
     }
 
     let params_array = if query.params.is_empty() {
@@ -86,7 +89,7 @@ fn generate_query_function(query: &QueryDef, overrides: &Overrides) -> String {
         let args: Vec<String> = query
             .params
             .iter()
-            .map(|p| format!("&{}", p.name))
+            .map(|p| format!("&{}", escape_rust_param_ident(&p.name, "client")))
             .collect();
         format!("&[{}]", args.join(", "))
     };

@@ -117,6 +117,44 @@ pub(crate) fn mask_sql_string_literals(sql: &str) -> String {
     out
 }
 
+/// Mask single-quoted string literals AND quoted identifiers (`"..."`, `` `...` ``, `[...]`)
+/// with ASCII spaces of the exact same byte length so keyword scanners do not mistake
+/// reserved-keyword column/table names like `"from"`, `"select"`, or `` `where` `` for SQL clauses.
+pub(crate) fn mask_sql_literals_and_quoted_idents(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    let mut quote: Option<char> = None;
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                let close = if q == '[' { ']' } else { q };
+                if c == close {
+                    if q != '[' && chars.peek() == Some(&close) {
+                        chars.next();
+                        out.push_str("  ");
+                        continue;
+                    }
+                    quote = None;
+                    out.push(c);
+                } else {
+                    for _ in 0..c.len_utf8() {
+                        out.push(' ');
+                    }
+                }
+            }
+            None => {
+                if matches!(c, '\'' | '"' | '`' | '[') {
+                    quote = Some(c);
+                }
+                out.push(c);
+            }
+        }
+    }
+
+    out
+}
+
 pub(crate) type InsertValueSpans = (Vec<String>, Vec<(usize, String)>);
 
 /// Extract column list, per-value expressions, and the byte start offset of

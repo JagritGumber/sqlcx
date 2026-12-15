@@ -5,6 +5,7 @@
 // better-sqlite3 stores dates/booleans/json as text/number. The defaults
 // match the pg/bun-sql behavior.
 
+use crate::generator::keywords::ts_prop_name;
 use crate::ir::{QueryDef, SqlType, SqlTypeCategory};
 use crate::utils::pascal_case;
 
@@ -58,7 +59,8 @@ pub fn generate_row_type<M: TsTypeMap + ?Sized>(map: &M, query: &QueryDef) -> St
         .returns
         .iter()
         .map(|col| {
-            let field_name = col.alias.as_deref().unwrap_or(&col.name);
+            let raw_name = col.alias.as_deref().unwrap_or(&col.name);
+            let field_name = ts_prop_name(raw_name);
             let ts = ts_type(map, &col.sql_type);
             let nullable = if col.nullable { " | null" } else { "" };
             format!("  {field_name}: {ts}{nullable};")
@@ -75,7 +77,13 @@ pub fn generate_params_type<M: TsTypeMap + ?Sized>(map: &M, query: &QueryDef) ->
     let fields: Vec<String> = query
         .params
         .iter()
-        .map(|p| format!("  {}: {};", p.name, ts_type(map, &p.sql_type)))
+        .map(|p| {
+            format!(
+                "  {}: {};",
+                ts_prop_name(&p.name),
+                ts_type(map, &p.sql_type)
+            )
+        })
         .collect();
     format!("export interface {type_name} {{\n{}\n}}", fields.join("\n"))
 }

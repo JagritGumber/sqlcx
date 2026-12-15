@@ -3,13 +3,34 @@
 // dict(row) because asyncpg Records are mapping-like.
 
 use crate::error::Result;
+use crate::generator::keywords::escape_python_ident;
 use crate::generator::python::common::{
     PyBodyCtx, PyDriverShape, PyTypeMap, generate_driver_files,
 };
 use crate::generator::{DriverGenerator, GeneratedFile};
-use crate::ir::{QueryCommand, QueryDef, SqlcxIR};
+use crate::ir::{ColumnDef, QueryCommand, QueryDef, SqlcxIR};
+use crate::utils::escape_string;
 
 pub struct AsyncpgGenerator;
+
+fn asyncpg_row_ctor(row_type: &str, returns: &[ColumnDef]) -> String {
+    let any_escaped = returns.iter().any(|col| {
+        let raw = col.alias.as_deref().unwrap_or(&col.name);
+        escape_python_ident(raw) != raw
+    });
+    if !any_escaped {
+        return format!("{row_type}(**dict(row))");
+    }
+    let args: Vec<String> = returns
+        .iter()
+        .map(|col| {
+            let raw = col.alias.as_deref().unwrap_or(&col.name);
+            let field = escape_python_ident(raw);
+            format!("{field}=row[\"{}\"]", escape_string(raw))
+        })
+        .collect();
+    format!("{row_type}({})", args.join(", "))
+}
 
 impl PyTypeMap for AsyncpgGenerator {}
 
@@ -36,23 +57,24 @@ impl PyDriverShape for AsyncpgGenerator {
         let args: Vec<String> = query
             .params
             .iter()
-            .map(|p| format!("params.{}", p.name))
+            .map(|p| format!("params.{}", escape_python_ident(&p.name)))
             .collect();
         format!(", {}", args.join(", "))
     }
     fn render_body(&self, ctx: &PyBodyCtx<'_>) -> (String, String) {
         let (sc, rt, pa) = (ctx.sql_const, ctx.row_type, ctx.params_arg);
+        let row_ctor = asyncpg_row_ctor(rt, ctx.returns);
         match ctx.command {
             QueryCommand::One => (
                 format!("{rt} | None"),
                 format!(
-                    "    row = await conn.fetchrow({sc}{pa})\n    if row is None:\n        return None\n    return {rt}(**dict(row))"
+                    "    row = await conn.fetchrow({sc}{pa})\n    if row is None:\n        return None\n    return {row_ctor}"
                 ),
             ),
             QueryCommand::Many => (
                 format!("list[{rt}]"),
                 format!(
-                    "    rows = await conn.fetch({sc}{pa})\n    return [{rt}(**dict(row)) for row in rows]"
+                    "    rows = await conn.fetch({sc}{pa})\n    return [{row_ctor} for row in rows]"
                 ),
             ),
             QueryCommand::Exec => (

@@ -4,6 +4,7 @@
 // int/str/str and binary as bytes.
 
 use crate::error::Result;
+use crate::generator::keywords::escape_python_ident;
 use crate::generator::python::common::{
     PyBodyCtx, PyDriverShape, PyTypeMap, generate_driver_files,
 };
@@ -87,7 +88,7 @@ impl PyDriverShape for Sqlite3Generator {
                     .params
                     .iter()
                     .find(|p| p.index == *idx)
-                    .map(|p| format!("params.{}", p.name))
+                    .map(|p| format!("params.{}", escape_python_ident(&p.name)))
                     .unwrap_or_else(|| "None".to_string())
             })
             .collect();

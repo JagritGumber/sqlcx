@@ -9,6 +9,7 @@ use crate::generator::go::common::{
     escape_sql, func_params_with_overrides, generate_result_struct,
     generate_row_struct_with_overrides, query_args, scan_fields, sql_const_name,
 };
+use crate::generator::keywords::escape_go_param_ident;
 use crate::generator::{DriverGenerator, GeneratedFile};
 use crate::ir::{ColumnDef, Overrides, QueryCommand, QueryDef, SqlcxIR};
 use crate::utils::pascal_case;
@@ -164,7 +165,7 @@ fn generate_query_function(
                     .params
                     .iter()
                     .find(|p| p.index == *idx)
-                    .map(|p| p.name.clone())
+                    .map(|p| escape_go_param_ident(&p.name))
                     .unwrap_or_else(|| "nil".to_string())
             })
             .collect();

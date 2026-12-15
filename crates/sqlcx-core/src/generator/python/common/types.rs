@@ -5,6 +5,7 @@
 // sqlite3 overrides Boolean→int (SQLite stores booleans as 0/1), Date→str,
 // and Json→str (SQLite stores these as text).
 
+use crate::generator::keywords::escape_python_ident;
 use crate::ir::{QueryDef, SqlType, SqlTypeCategory};
 use crate::utils::pascal_case;
 
@@ -73,7 +74,7 @@ pub fn generate_row_class<M: PyTypeMap + ?Sized>(map: &M, query: &QueryDef) -> S
         .returns
         .iter()
         .map(|col| {
-            let name = col.alias.as_deref().unwrap_or(&col.name);
+            let name = escape_python_ident(col.alias.as_deref().unwrap_or(&col.name));
             let ty = py_type(map, &col.sql_type);
             if col.nullable {
                 format!("    {}: {} | None", name, ty)
@@ -93,7 +94,13 @@ pub fn generate_params_class<M: PyTypeMap + ?Sized>(map: &M, query: &QueryDef) -
     let fields: Vec<String> = query
         .params
         .iter()
-        .map(|p| format!("    {}: {}", p.name, py_type(map, &p.sql_type)))
+        .map(|p| {
+            format!(
+                "    {}: {}",
+                escape_python_ident(&p.name),
+                py_type(map, &p.sql_type)
+            )
+        })
         .collect();
     format!("@dataclass\nclass {}:\n{}", class_name, fields.join("\n"))
 }

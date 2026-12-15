@@ -9,6 +9,7 @@ use std::path::Path;
 
 use crate::error::Result;
 use crate::generator::GeneratedFile;
+use crate::generator::keywords::{escape_ts_ident, ts_prop_access};
 use crate::generator::typescript::common::{
     TsTypeMap, generate_params_type, generate_row_type, json_stringify,
 };
@@ -40,10 +41,11 @@ pub trait TsDriverShape: TsTypeMap {
 }
 
 pub fn generate_query_function<D: TsDriverShape + ?Sized>(driver: &D, query: &QueryDef) -> String {
-    let fn_name = camel_case(&query.name);
+    let raw_fn_name = camel_case(&query.name);
+    let fn_name = escape_ts_ident(&raw_fn_name);
     let row_type_name = format!("{}Row", pascal_case(&query.name));
     let params_type_name = format!("{}Params", pascal_case(&query.name));
-    let sql_const_name = format!("{fn_name}Sql");
+    let sql_const_name = format!("{raw_fn_name}Sql");
     let has_params = !query.params.is_empty();
     let row_type = generate_row_type(driver, query);
     let params_interface = generate_params_type(driver, query);
@@ -100,7 +102,7 @@ fn build_values_spread(query: &QueryDef, indices: &[u32]) -> String {
         query
             .params
             .iter()
-            .map(|p| format!("params.{}", p.name))
+            .map(|p| ts_prop_access("params", &p.name))
             .collect()
     } else {
         indices
@@ -110,7 +112,7 @@ fn build_values_spread(query: &QueryDef, indices: &[u32]) -> String {
                     .params
                     .iter()
                     .find(|p| p.index == *idx)
-                    .map(|p| format!("params.{}", p.name))
+                    .map(|p| ts_prop_access("params", &p.name))
                     .unwrap_or_else(|| "undefined".to_string())
             })
             .collect()

@@ -2,6 +2,7 @@
 // placeholders + dict params arg. Sync functions against psycopg.Connection.
 
 use crate::error::Result;
+use crate::generator::keywords::escape_python_ident;
 use crate::generator::python::common::{
     PyBodyCtx, PyDriverShape, PyTypeMap, generate_driver_files,
 };
@@ -68,7 +69,7 @@ impl PyDriverShape for PsycopgGenerator {
         let entries: Vec<String> = query
             .params
             .iter()
-            .map(|p| format!("\"{}\": params.{}", p.name, p.name))
+            .map(|p| format!("\"{}\": params.{}", p.name, escape_python_ident(&p.name)))
             .collect();
         format!("{{{}}}", entries.join(", "))
     }

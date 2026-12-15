@@ -25,7 +25,8 @@ use crate::parser::joins::{
     parse_join_clauses, split_as_alias,
 };
 use crate::parser::{
-    extract_insert_cols_and_values, mask_sql_string_literals, split_column_defs, strip_ident_quotes,
+    extract_insert_cols_and_values, mask_sql_literals_and_quoted_idents, mask_sql_string_literals,
+    split_column_defs, strip_ident_quotes,
 };
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -306,7 +307,8 @@ fn extract_clause_at_depth0<'a>(
     start_kw: &[u8],
     stop_kws: &[&[u8]],
 ) -> Option<&'a str> {
-    let bytes = masked_sql.as_bytes();
+    let scan = mask_sql_literals_and_quoted_idents(masked_sql);
+    let bytes = scan.as_bytes();
     let mut depth = 0i32;
     let mut clause_start = None;
 

@@ -5,7 +5,7 @@ use crate::error::{Result, SqlcxError};
 use crate::ir::{ColumnDef, EnumDef, TableDef};
 use crate::parser::expr::{SqlDialect, unify_sql_types};
 use crate::parser::joins::resolve_select_columns_for_dialect;
-use crate::parser::{find_from_table_in_sql, mask_sql_string_literals};
+use crate::parser::{find_from_table_in_sql, mask_sql_literals_and_quoted_idents};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetOp {
@@ -98,7 +98,7 @@ fn normalize_branch_span(masked: &str, mut start: usize, mut end: usize) -> (usi
 /// Split a SQL statement at top-level (depth 0, outside string literals)
 /// `UNION [ALL|DISTINCT]`, `INTERSECT [ALL|DISTINCT]`, and `EXCEPT [ALL|DISTINCT]` operators.
 pub fn split_compound_branches(sql: &str) -> Vec<CompoundBranch> {
-    let masked = mask_sql_string_literals(sql);
+    let masked = mask_sql_literals_and_quoted_idents(sql);
     let bytes = masked.as_bytes();
     let mut depth = 0i32;
     let mut branches = Vec::new();

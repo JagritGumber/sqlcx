@@ -1,4 +1,5 @@
 use crate::error::Result;
+use crate::generator::keywords::escape_go_exported_ident;
 use crate::generator::{GeneratedFile, SchemaGenerator, find_type_override};
 use crate::ir::{ColumnDef, Overrides, SqlType, SqlTypeCategory, SqlcxIR};
 use crate::utils::pascal_case;
@@ -91,11 +92,11 @@ fn generate_select_struct(
     columns: &[ColumnDef],
     overrides: &Overrides,
 ) -> String {
-    let struct_name = pascal_case(table_name);
+    let struct_name = escape_go_exported_ident(&pascal_case(table_name));
     let fields: Vec<String> = columns
         .iter()
         .map(|col| {
-            let field_name = pascal_case(&col.name);
+            let field_name = escape_go_exported_ident(&pascal_case(&col.name));
             let field_type = if col.nullable {
                 nullable_go_type(&col.sql_type, overrides)
             } else {
@@ -128,7 +129,7 @@ fn generate_insert_struct(
     let fields: Vec<String> = insertable
         .iter()
         .map(|col| {
-            let field_name = pascal_case(&col.name);
+            let field_name = escape_go_exported_ident(&pascal_case(&col.name));
             let field_type = if col.nullable || col.has_default {
                 nullable_go_type(&col.sql_type, overrides)
             } else {
@@ -154,7 +155,7 @@ fn generate_insert_struct(
 fn compute_padding(field_name: &str, columns: &[ColumnDef], _nullable_insert: bool) -> String {
     let max_len = columns
         .iter()
-        .map(|c| pascal_case(&c.name).len())
+        .map(|c| escape_go_exported_ident(&pascal_case(&c.name)).len())
         .max()
         .unwrap_or(0);
     let pad = max_len.saturating_sub(field_name.len()) + 1;
@@ -164,7 +165,7 @@ fn compute_padding(field_name: &str, columns: &[ColumnDef], _nullable_insert: bo
 fn compute_padding_refs(field_name: &str, columns: &[&ColumnDef]) -> String {
     let max_len = columns
         .iter()
-        .map(|c| pascal_case(&c.name).len())
+        .map(|c| escape_go_exported_ident(&pascal_case(&c.name)).len())
         .max()
         .unwrap_or(0);
     let pad = max_len.saturating_sub(field_name.len()) + 1;

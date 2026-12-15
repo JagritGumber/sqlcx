@@ -5,13 +5,14 @@ use regex::Regex;
 
 use crate::error::Result;
 use crate::ir::{ColumnDef, EnumDef, QueryDef, SqlType, SqlTypeCategory, TableDef};
+use crate::parser::compound::{resolve_compound_select_columns, split_compound_branches};
 use crate::parser::cte::resolve_cte_context_for_dialect;
 use crate::parser::ddl::{
     TableConstraint, extract_create_table_blocks, parse_column_flags, parse_table_constraint,
     push_unique_constraint, push_unique_pk, read_sql_ident, split_table_body_items,
 };
 use crate::parser::expr::SqlDialect;
-use crate::parser::joins::{parse_join_clauses, resolve_select_columns_for_dialect};
+use crate::parser::joins::parse_join_clauses;
 use crate::parser::{
     DatabaseParser, InferredParamCol, apply_column_annotations, build_params,
     extract_insert_cols_and_values, find_from_table_in_sql, mask_sql_string_literals,
@@ -388,7 +389,7 @@ fn resolve_return_columns(
         return Ok(returning);
     }
 
-    resolve_select_columns_for_dialect(
+    resolve_compound_select_columns(
         sql,
         table,
         schema_tables,
@@ -465,9 +466,26 @@ impl DatabaseParser for PostgresParser {
                     merge_inferred_params(&mut inferred_cols, cte_inferred);
                 }
             }
-            let mut main_inferred = infer_param_columns(main_sql);
-            resolve_inferred_param_types(&mut main_inferred, table, alias_map.as_ref());
-            merge_inferred_params(&mut inferred_cols, main_inferred);
+            let main_branches = split_compound_branches(main_sql);
+            if main_branches.len() > 1 {
+                for branch in &main_branches {
+                    let branch_sql = &main_sql[branch.start..branch.end];
+                    let branch_table = find_from_table_in_sql(branch_sql, effective_tables);
+                    let branch_alias_map =
+                        parse_join_clauses(branch_sql, effective_tables, source_file).ok();
+                    let mut branch_inferred = infer_param_columns(branch_sql);
+                    resolve_inferred_param_types(
+                        &mut branch_inferred,
+                        branch_table,
+                        branch_alias_map.as_ref(),
+                    );
+                    merge_inferred_params(&mut inferred_cols, branch_inferred);
+                }
+            } else {
+                let mut main_inferred = infer_param_columns(main_sql);
+                resolve_inferred_param_types(&mut main_inferred, table, alias_map.as_ref());
+                merge_inferred_params(&mut inferred_cols, main_inferred);
+            }
 
             let params = build_params(
                 &block.comments,
@@ -1180,5 +1198,67 @@ GROUP BY o.id, o.slug, o.tier;
             SqlTypeCategory::String
         );
         assert!(!summary.returns[4].nullable);
+    }
+
+    #[test]
+    fn infers_compound_union_intersect_except_and_branch_params() {
+        let parser = PostgresParser::new();
+        let schema = r#"
+CREATE TABLE users (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  bio TEXT
+);
+CREATE TABLE orgs (
+  id BIGINT PRIMARY KEY,
+  slug TEXT NOT NULL,
+  description TEXT
+);
+"#;
+        let (tables, enums) = parser.parse_schema(schema).unwrap();
+        let sql = r#"
+-- name: SearchDirectory :many
+SELECT id, name AS label, bio AS summary FROM users WHERE name = $1
+UNION ALL
+SELECT id, slug, description FROM orgs WHERE slug = $2
+ORDER BY id;
+
+-- name: CommonIds :many
+SELECT id FROM users WHERE id > $1
+INTERSECT
+SELECT id FROM orgs WHERE id < $2;
+
+-- name: UsersWithoutOrgSlug :many
+SELECT name FROM users
+EXCEPT
+SELECT slug FROM orgs;
+"#;
+        let queries = parser.parse_queries(sql, &tables, &enums, "q.sql").unwrap();
+        assert_eq!(queries.len(), 3);
+
+        let search = &queries[0];
+        assert_eq!(search.returns.len(), 3);
+        assert_eq!(search.returns[0].name, "id");
+        assert_eq!(search.returns[0].sql_type.normalized, "bigint");
+        assert!(!search.returns[0].nullable);
+        assert_eq!(search.returns[1].alias.as_deref(), Some("label"));
+        assert!(!search.returns[1].nullable);
+        assert_eq!(search.returns[2].alias.as_deref(), Some("summary"));
+        assert!(search.returns[2].nullable);
+        assert_eq!(search.params.len(), 2);
+        assert_eq!(search.params[0].name, "name");
+        assert_eq!(search.params[0].sql_type.category, SqlTypeCategory::String);
+        assert_eq!(search.params[1].name, "slug");
+        assert_eq!(search.params[1].sql_type.category, SqlTypeCategory::String);
+
+        let common = &queries[1];
+        assert_eq!(common.returns.len(), 1);
+        assert_eq!(common.returns[0].sql_type.normalized, "bigint");
+        assert!(!common.returns[0].nullable);
+
+        let diff = &queries[2];
+        assert_eq!(diff.returns.len(), 1);
+        assert_eq!(diff.returns[0].name, "name");
+        assert!(!diff.returns[0].nullable);
     }
 }

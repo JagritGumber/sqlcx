@@ -5,13 +5,14 @@ use regex::Regex;
 
 use crate::error::Result;
 use crate::ir::{ColumnDef, EnumDef, QueryDef, SqlType, SqlTypeCategory, TableDef};
+use crate::parser::compound::{resolve_compound_select_columns, split_compound_branches};
 use crate::parser::cte::resolve_cte_context_for_dialect;
 use crate::parser::ddl::{
     TableConstraint, extract_create_table_blocks, parse_column_flags, parse_table_constraint,
     push_unique_constraint, push_unique_pk, read_sql_ident, split_table_body_items,
 };
 use crate::parser::expr::SqlDialect;
-use crate::parser::joins::{parse_join_clauses, resolve_select_columns_for_dialect};
+use crate::parser::joins::parse_join_clauses;
 use crate::parser::{
     DatabaseParser, apply_column_annotations, build_params, extract_qmark_positions,
     find_from_table_in_sql, infer_qmark_param_columns_in_span, mask_sql_string_literals,
@@ -243,7 +244,7 @@ fn resolve_return_columns(
     enums: &[EnumDef],
     source_file: &str,
 ) -> Result<Vec<ColumnDef>> {
-    resolve_select_columns_for_dialect(
+    resolve_compound_select_columns(
         sql,
         table,
         schema_tables,
@@ -328,14 +329,36 @@ impl DatabaseParser for MySqlParser {
                     merge_inferred_params(&mut inferred_cols, cte_inferred);
                 }
             }
-            let mut main_inferred = infer_qmark_param_columns_in_span(
-                &masked_full,
-                main_start,
-                block.sql.len(),
-                &question_positions,
-            );
-            resolve_inferred_param_types(&mut main_inferred, table, alias_map.as_ref());
-            merge_inferred_params(&mut inferred_cols, main_inferred);
+            let main_branches = split_compound_branches(main_sql);
+            if main_branches.len() > 1 {
+                for branch in &main_branches {
+                    let branch_sql = &main_sql[branch.start..branch.end];
+                    let branch_table = find_from_table_in_sql(branch_sql, effective_tables);
+                    let branch_alias_map =
+                        parse_join_clauses(branch_sql, effective_tables, source_file).ok();
+                    let mut branch_inferred = infer_qmark_param_columns_in_span(
+                        &masked_full,
+                        main_start + branch.start,
+                        main_start + branch.end,
+                        &question_positions,
+                    );
+                    resolve_inferred_param_types(
+                        &mut branch_inferred,
+                        branch_table,
+                        branch_alias_map.as_ref(),
+                    );
+                    merge_inferred_params(&mut inferred_cols, branch_inferred);
+                }
+            } else {
+                let mut main_inferred = infer_qmark_param_columns_in_span(
+                    &masked_full,
+                    main_start,
+                    block.sql.len(),
+                    &question_positions,
+                );
+                resolve_inferred_param_types(&mut main_inferred, table, alias_map.as_ref());
+                merge_inferred_params(&mut inferred_cols, main_inferred);
+            }
 
             let params = build_params(
                 &block.comments,
@@ -738,5 +761,27 @@ SELECT EXISTS (SELECT 1 FROM users WHERE id = ?) AS found;
         assert!(!ex.returns[0].nullable);
         assert_eq!(ex.params.len(), 1);
         assert_eq!(ex.params[0].name, "id");
+    }
+
+    #[test]
+    fn infers_mysql_compound_union_and_branch_params() {
+        let parser = MySqlParser::new();
+        let (tables, enums) = parser.parse_schema(join_schema()).unwrap();
+        let sql = r#"
+-- name: CombinedEntities :many
+SELECT id, name AS label FROM users WHERE name = ?
+UNION ALL
+SELECT id, NULL FROM orgs WHERE slug = ?;
+"#;
+        let queries = parser.parse_queries(sql, &tables, &enums, "q.sql").unwrap();
+        let q = &queries[0];
+        assert_eq!(q.returns.len(), 2);
+        assert!(!q.returns[0].nullable);
+        assert_eq!(q.returns[1].alias.as_deref(), Some("label"));
+        assert_eq!(q.returns[1].sql_type.category, SqlTypeCategory::String);
+        assert!(q.returns[1].nullable);
+        assert_eq!(q.params.len(), 2);
+        assert_eq!(q.params[0].name, "name");
+        assert_eq!(q.params[1].name, "slug");
     }
 }

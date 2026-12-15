@@ -1,3 +1,4 @@
+pub mod compound;
 pub mod cte;
 pub(crate) mod ddl;
 pub mod expr;

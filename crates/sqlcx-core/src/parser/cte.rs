@@ -9,6 +9,7 @@
 
 use crate::error::{Result, SqlcxError};
 use crate::ir::{ColumnDef, EnumDef, TableDef};
+use crate::parser::compound::{resolve_compound_select_columns, split_compound_branches};
 use crate::parser::expr::SqlDialect;
 use crate::parser::joins::resolve_select_columns_for_dialect;
 use crate::parser::{
@@ -26,6 +27,7 @@ pub(crate) struct ParsedCte {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedWithClause {
+    pub is_recursive: bool,
     pub ctes: Vec<ParsedCte>,
     pub main_start: usize,
 }
@@ -144,10 +146,13 @@ pub(crate) fn parse_with_clause(sql: &str, source_file: &str) -> Result<Option<P
     pos = skip_ws(bytes, pos);
 
     // Optional RECURSIVE keyword
-    if keyword_at(bytes, pos, b"RECURSIVE") {
+    let is_recursive = if keyword_at(bytes, pos, b"RECURSIVE") {
         pos += 9;
         pos = skip_ws(bytes, pos);
-    }
+        true
+    } else {
+        false
+    };
 
     let mut ctes = Vec::new();
 
@@ -231,6 +236,7 @@ pub(crate) fn parse_with_clause(sql: &str, source_file: &str) -> Result<Option<P
     }
 
     Ok(Some(ParsedWithClause {
+        is_recursive,
         ctes,
         main_start: pos,
     }))
@@ -310,39 +316,67 @@ pub(crate) fn resolve_cte_context_for_dialect(
 
     for cte in &parsed.ctes {
         let body = &sql[cte.body_start..cte.body_end];
-        let anchor_sql = first_set_branch(body);
+        let branches = split_compound_branches(body);
+        let is_compound = branches.len() > 1;
 
-        // Support nested WITH inside a CTE body if present.
-        let (inner_tables, resolved_anchor_sql) = if let Some(nested) =
-            resolve_cte_context_for_dialect(
-                anchor_sql,
-                &effective_tables,
-                enums,
-                dialect,
-                source_file,
-                supports_returning,
-            )? {
-            (nested.effective_tables, &anchor_sql[nested.main_start..])
-        } else {
-            (effective_tables.clone(), anchor_sql)
-        };
-
-        let anchor_table = find_from_table_in_sql(resolved_anchor_sql, &inner_tables);
-
-        let mut resolved_cols: Vec<ColumnDef> = if supports_returning
-            && let Some(ret_cols) =
-                resolve_returning_columns_in_sql(resolved_anchor_sql, anchor_table)
-        {
-            ret_cols
-        } else {
-            resolve_select_columns_for_dialect(
-                resolved_anchor_sql,
-                anchor_table,
+        let mut resolved_cols: Vec<ColumnDef> = if is_compound && !parsed.is_recursive {
+            let (inner_tables, resolved_body) = if let Some(nested) =
+                resolve_cte_context_for_dialect(
+                    body,
+                    &effective_tables,
+                    enums,
+                    dialect,
+                    source_file,
+                    supports_returning,
+                )? {
+                (nested.effective_tables, &body[nested.main_start..])
+            } else {
+                (effective_tables.clone(), body)
+            };
+            let first_table = find_from_table_in_sql(resolved_body, &inner_tables);
+            resolve_compound_select_columns(
+                resolved_body,
+                first_table,
                 &inner_tables,
                 enums,
                 dialect,
                 source_file,
             )?
+        } else {
+            let anchor_sql = first_set_branch(body);
+
+            // Support nested WITH inside a CTE body if present.
+            let (inner_tables, resolved_anchor_sql) = if let Some(nested) =
+                resolve_cte_context_for_dialect(
+                    anchor_sql,
+                    &effective_tables,
+                    enums,
+                    dialect,
+                    source_file,
+                    supports_returning,
+                )? {
+                (nested.effective_tables, &anchor_sql[nested.main_start..])
+            } else {
+                (effective_tables.clone(), anchor_sql)
+            };
+
+            let anchor_table = find_from_table_in_sql(resolved_anchor_sql, &inner_tables);
+
+            if supports_returning
+                && let Some(ret_cols) =
+                    resolve_returning_columns_in_sql(resolved_anchor_sql, anchor_table)
+            {
+                ret_cols
+            } else {
+                resolve_select_columns_for_dialect(
+                    resolved_anchor_sql,
+                    anchor_table,
+                    &inner_tables,
+                    enums,
+                    dialect,
+                    source_file,
+                )?
+            }
         };
 
         // Materialize each projected column onto the virtual CTE table.
@@ -368,9 +402,19 @@ pub(crate) fn resolve_cte_context_for_dialect(
 
         upsert_virtual_table(&mut effective_tables, virtual_table);
 
-        // Save visible tables for param inference inside this CTE (including the CTE
-        // itself so recursive branches referencing it can resolve column types too).
-        cte_scopes.push((cte.body_start, cte.body_end, effective_tables.clone()));
+        // Save visible tables for param inference inside this CTE (per branch when compound,
+        // including the CTE itself so recursive branches referencing it can resolve column types).
+        if branches.len() > 1 {
+            for b in &branches {
+                cte_scopes.push((
+                    cte.body_start + b.start,
+                    cte.body_start + b.end,
+                    effective_tables.clone(),
+                ));
+            }
+        } else {
+            cte_scopes.push((cte.body_start, cte.body_end, effective_tables.clone()));
+        }
     }
 
     Ok(Some(CteResolution {

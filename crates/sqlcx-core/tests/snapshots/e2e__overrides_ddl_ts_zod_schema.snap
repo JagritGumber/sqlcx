@@ -1,0 +1,33 @@
+---
+source: crates/sqlcx-core/tests/e2e.rs
+expression: ts_schema
+---
+import { z } from "zod";
+
+type Prettify<T> = { [K in keyof T]: T[K] } & {};
+
+export const SelectInvoices = z.object({
+  "tenant_id": z.string(),
+  "invoice_id": z.string(),
+  "code": z.string(),
+  "amount": z.string(),
+  "note": z.string().nullable(),
+  "issued_at": z.date(),
+  "meta": z.unknown().nullable(),
+  "tag_ids": z.array(z.string())
+});
+
+export const InsertInvoices = z.object({
+  "tenant_id": z.string(),
+  "invoice_id": z.string().optional(),
+  "code": z.string(),
+  "amount": z.string().optional(),
+  "note": z.string().nullable().optional(),
+  "issued_at": z.date().optional(),
+  "meta": z.unknown().nullable().optional(),
+  "tag_ids": z.array(z.string())
+});
+
+export type SelectInvoices = Prettify<z.infer<typeof SelectInvoices>>;
+
+export type InsertInvoices = Prettify<z.infer<typeof InsertInvoices>>;

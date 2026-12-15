@@ -389,3 +389,476 @@ fn invalid_inputs_produce_clear_diagnostics() {
         );
     }
 }
+
+#[test]
+fn outer_joins_and_single_table_qualified_snapshots_all_languages() {
+    let schema = r#"
+CREATE TABLE orgs (
+  id SERIAL PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  org_id INTEGER NOT NULL REFERENCES orgs(id),
+  name TEXT NOT NULL
+);
+"#;
+    let queries_sql = r#"
+-- name: ListUsersWithOptionalOrg :many
+SELECT u.id AS user_id, u.name, o.slug AS org_slug
+FROM users u
+LEFT JOIN orgs o ON u.org_id = o.id
+WHERE u.id = $1;
+
+-- name: ListOrgsWithOptionalUser :many
+SELECT u.name AS user_name, o.slug
+FROM users u
+RIGHT OUTER JOIN orgs o ON u.org_id = o.id;
+
+-- name: FullOuterUserOrgs :many
+SELECT u.name AS user_name, o.slug AS org_slug
+FROM users u
+FULL OUTER JOIN orgs o ON u.org_id = o.id;
+
+-- name: GetUserQualified :one
+SELECT u.id, u.name AS display_name
+FROM users u
+WHERE u.id = $1;
+"#;
+
+    let parser = resolve_parser("postgres").unwrap();
+    let (tables, enums) = parser.parse_schema(schema).unwrap();
+    let queries = parser
+        .parse_queries(queries_sql, &tables, &enums, "queries/joins.sql")
+        .unwrap();
+    let ir = SqlcxIR {
+        tables,
+        queries,
+        enums,
+    };
+
+    let targets = [
+        (
+            "typescript",
+            "typebox",
+            "pg",
+            "joins.queries.ts",
+            "outer_join_ts_pg",
+        ),
+        (
+            "python",
+            "pydantic",
+            "psycopg",
+            "joins_queries.py",
+            "outer_join_py_psycopg",
+        ),
+        (
+            "go",
+            "structs",
+            "database-sql",
+            "joins.queries.go",
+            "outer_join_go_database_sql",
+        ),
+        (
+            "rust",
+            "serde",
+            "sqlx",
+            "joins_queries.rs",
+            "outer_join_rust_sqlx",
+        ),
+    ];
+
+    for (lang, schema_gen, driver, expected_file, snap_name) in targets {
+        let plugin = resolve_language(lang, schema_gen, driver).unwrap();
+        let files = plugin
+            .generate(
+                &ir,
+                &TargetConfig {
+                    language: lang.to_string(),
+                    out: "./out".to_string(),
+                    schema: schema_gen.to_string(),
+                    driver: driver.to_string(),
+                    overrides: std::collections::HashMap::new(),
+                },
+            )
+            .unwrap();
+        let file = files
+            .iter()
+            .find(|f| f.path == expected_file)
+            .unwrap_or_else(|| panic!("missing {expected_file} for {lang}/{driver}"));
+        insta::assert_snapshot!(snap_name, &file.content);
+    }
+}
+
+#[test]
+fn cte_queries_snapshots_all_languages() {
+    let schema = r#"
+CREATE TABLE orgs (
+  id SERIAL PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  org_id INTEGER NOT NULL REFERENCES orgs(id),
+  name TEXT NOT NULL,
+  email TEXT NOT NULL UNIQUE
+);
+"#;
+    let queries_sql = r#"
+-- name: FindNamedMembersWithOrg :many
+WITH matching_users AS (
+  SELECT id, name, org_id FROM users WHERE name = $1
+),
+member_orgs AS (
+  SELECT mu.id AS user_id, mu.name, o.slug
+  FROM matching_users mu
+  LEFT JOIN orgs o ON mu.org_id = o.id
+)
+SELECT user_id, name, slug FROM member_orgs WHERE slug = $2;
+
+-- name: CreateUserAndReturn :one
+WITH inserted (user_id, contact_email) AS (
+  INSERT INTO users (org_id, name, email) VALUES ($1, $2, $3) RETURNING id, email
+)
+SELECT user_id, contact_email FROM inserted;
+"#;
+
+    let parser = resolve_parser("postgres").unwrap();
+    let (tables, enums) = parser.parse_schema(schema).unwrap();
+    let queries = parser
+        .parse_queries(queries_sql, &tables, &enums, "queries/cte.sql")
+        .unwrap();
+    let ir = SqlcxIR {
+        tables,
+        queries,
+        enums,
+    };
+
+    let targets = [
+        ("typescript", "typebox", "pg", "cte.queries.ts", "cte_ts_pg"),
+        (
+            "python",
+            "pydantic",
+            "psycopg",
+            "cte_queries.py",
+            "cte_py_psycopg",
+        ),
+        ("go", "structs", "pgx", "cte.queries.go", "cte_go_pgx"),
+        (
+            "rust",
+            "serde",
+            "tokio-postgres",
+            "cte_queries.rs",
+            "cte_rust_tokio_postgres",
+        ),
+    ];
+
+    for (lang, schema_gen, driver, expected_file, snap_name) in targets {
+        let plugin = resolve_language(lang, schema_gen, driver).unwrap();
+        let files = plugin
+            .generate(
+                &ir,
+                &TargetConfig {
+                    language: lang.to_string(),
+                    out: "./out".to_string(),
+                    schema: schema_gen.to_string(),
+                    driver: driver.to_string(),
+                    overrides: std::collections::HashMap::new(),
+                },
+            )
+            .unwrap();
+        let file = files
+            .iter()
+            .find(|f| f.path == expected_file)
+            .unwrap_or_else(|| panic!("missing {expected_file} for {lang}/{driver}"));
+        insta::assert_snapshot!(snap_name, &file.content);
+    }
+}
+
+#[test]
+fn custom_type_overrides_and_complex_ddl_snapshots_all_languages() {
+    let schema = r#"
+CREATE TABLE IF NOT EXISTS public."invoices" (
+  "tenant_id" UUID NOT NULL,
+  "invoice_id" UUID NOT NULL DEFAULT gen_random_uuid(),
+  "code" TEXT NOT NULL UNIQUE CHECK (length(trim("code")) > 0),
+  "amount" NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK ("amount" >= 0),
+  "note" TEXT DEFAULT 'a, b (NOT NULL)' CHECK ("note" IS NOT NULL OR "amount" > 0),
+  "issued_at" TIMESTAMP(6) WITH TIME ZONE NOT NULL DEFAULT NOW(),
+  "meta" JSONB DEFAULT '{}'::jsonb,
+  "tag_ids" UUID[] NOT NULL,
+  CONSTRAINT "pk_invoices" PRIMARY KEY ("tenant_id", "invoice_id"),
+  CONSTRAINT "uq_tenant_code" UNIQUE ("tenant_id", "code")
+);
+"#;
+    let queries_sql = r#"
+-- name: GetInvoice :one
+SELECT i.invoice_id, i.amount, i.note, i.issued_at, i.meta
+FROM invoices i
+WHERE i.tenant_id = $1 AND i.invoice_id = $2;
+"#;
+
+    let parser = resolve_parser("postgres").unwrap();
+    let (tables, enums) = parser.parse_schema(schema).unwrap();
+    assert_eq!(tables.len(), 1);
+    assert_eq!(tables[0].primary_key, vec!["tenant_id", "invoice_id"]);
+    assert_eq!(
+        tables[0].unique_constraints,
+        vec![
+            vec!["code".to_string()],
+            vec!["tenant_id".to_string(), "code".to_string()],
+        ]
+    );
+
+    let queries = parser
+        .parse_queries(queries_sql, &tables, &enums, "queries/invoices.sql")
+        .unwrap();
+    let ir = SqlcxIR {
+        tables,
+        queries,
+        enums,
+    };
+
+    // TypeScript (Zod + pg)
+    let ts_overrides = std::collections::HashMap::from([
+        ("uuid".to_string(), "string".to_string()),
+        ("numeric".to_string(), "string".to_string()),
+    ]);
+    let ts_files = resolve_language("typescript", "zod", "pg")
+        .unwrap()
+        .generate(
+            &ir,
+            &TargetConfig {
+                language: "typescript".to_string(),
+                out: "./out".to_string(),
+                schema: "zod".to_string(),
+                driver: "pg".to_string(),
+                overrides: ts_overrides,
+            },
+        )
+        .unwrap();
+    let ts_schema = &ts_files
+        .iter()
+        .find(|f| f.path == "schema.ts")
+        .unwrap()
+        .content;
+    insta::assert_snapshot!("overrides_ddl_ts_zod_schema", ts_schema);
+
+    // Python (Pydantic)
+    let py_overrides = std::collections::HashMap::from([
+        ("uuid".to_string(), "str".to_string()),
+        ("numeric".to_string(), "Decimal".to_string()),
+        ("timestamp with time zone".to_string(), "str".to_string()),
+        ("jsonb".to_string(), "str".to_string()),
+    ]);
+    let py_files = resolve_language("python", "pydantic", "none")
+        .unwrap()
+        .generate(
+            &ir,
+            &TargetConfig {
+                language: "python".to_string(),
+                out: "./out".to_string(),
+                schema: "pydantic".to_string(),
+                driver: "none".to_string(),
+                overrides: py_overrides,
+            },
+        )
+        .unwrap();
+    let py_models = &py_files
+        .iter()
+        .find(|f| f.path == "models.py")
+        .unwrap()
+        .content;
+    insta::assert_snapshot!("overrides_ddl_py_models", py_models);
+
+    // Go (structs + database-sql)
+    let go_overrides = std::collections::HashMap::from([
+        ("uuid".to_string(), "uuid.UUID".to_string()),
+        ("numeric".to_string(), "decimal.Decimal".to_string()),
+        ("timestamp with time zone".to_string(), "string".to_string()),
+        ("jsonb".to_string(), "string".to_string()),
+    ]);
+    let go_files = resolve_language("go", "structs", "database-sql")
+        .unwrap()
+        .generate(
+            &ir,
+            &TargetConfig {
+                language: "go".to_string(),
+                out: "./out".to_string(),
+                schema: "structs".to_string(),
+                driver: "database-sql".to_string(),
+                overrides: go_overrides,
+            },
+        )
+        .unwrap();
+    let go_models = &go_files
+        .iter()
+        .find(|f| f.path == "models.go")
+        .unwrap()
+        .content;
+    let go_queries = &go_files
+        .iter()
+        .find(|f| f.path == "invoices.queries.go")
+        .unwrap()
+        .content;
+    assert!(!go_models.contains("\"time\""));
+    assert!(!go_models.contains("\"encoding/json\""));
+    assert!(!go_queries.contains("\"time\""));
+    assert!(!go_queries.contains("\"encoding/json\""));
+    insta::assert_snapshot!("overrides_ddl_go_models", go_models);
+    insta::assert_snapshot!("overrides_ddl_go_queries", go_queries);
+
+    // Rust (serde + sqlx)
+    let rust_overrides = std::collections::HashMap::from([
+        ("uuid".to_string(), "uuid::Uuid".to_string()),
+        ("numeric".to_string(), "rust_decimal::Decimal".to_string()),
+        ("timestamp with time zone".to_string(), "String".to_string()),
+        ("jsonb".to_string(), "String".to_string()),
+    ]);
+    let rust_files = resolve_language("rust", "serde", "sqlx")
+        .unwrap()
+        .generate(
+            &ir,
+            &TargetConfig {
+                language: "rust".to_string(),
+                out: "./out".to_string(),
+                schema: "serde".to_string(),
+                driver: "sqlx".to_string(),
+                overrides: rust_overrides,
+            },
+        )
+        .unwrap();
+    let rust_models = &rust_files
+        .iter()
+        .find(|f| f.path == "models.rs")
+        .unwrap()
+        .content;
+    let rust_queries = &rust_files
+        .iter()
+        .find(|f| f.path == "invoices_queries.rs")
+        .unwrap()
+        .content;
+    assert!(!rust_models.contains("use chrono;"));
+    assert!(!rust_models.contains("use serde_json;"));
+    insta::assert_snapshot!("overrides_ddl_rust_models", rust_models);
+    insta::assert_snapshot!("overrides_ddl_rust_queries", rust_queries);
+}
+
+#[test]
+fn complex_ddl_cte_and_outer_join_mysql_and_sqlite_end_to_end() {
+    // MySQL
+    let mysql_schema = r#"
+CREATE TABLE `accounts` (
+  `tenant_id` BIGINT UNSIGNED NOT NULL,
+  `account_id` BIGINT UNSIGNED NOT NULL,
+  `email` VARCHAR(255) NOT NULL UNIQUE,
+  `created_at` DATETIME NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+  CONSTRAINT `pk_accounts` PRIMARY KEY (`tenant_id`, `account_id`),
+  UNIQUE KEY `uq_tenant_email` (`tenant_id`, `email`(191))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE `profiles` (
+  `account_id` BIGINT UNSIGNED PRIMARY KEY,
+  `handle` VARCHAR(64) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"#;
+    let mysql_queries = r#"
+-- name: FindAccountProfile :one
+WITH tenant_accounts AS (
+  SELECT account_id, email FROM accounts WHERE tenant_id = ?
+)
+SELECT ta.account_id, ta.email, p.handle
+FROM tenant_accounts ta
+LEFT JOIN profiles p ON ta.account_id = p.account_id
+WHERE ta.email = ?;
+"#;
+    let mysql_parser = resolve_parser("mysql").unwrap();
+    let (m_tables, m_enums) = mysql_parser.parse_schema(mysql_schema).unwrap();
+    let m_queries = mysql_parser
+        .parse_queries(mysql_queries, &m_tables, &m_enums, "queries/accounts.sql")
+        .unwrap();
+    let m_ir = SqlcxIR {
+        tables: m_tables,
+        queries: m_queries,
+        enums: m_enums,
+    };
+    let rust_mysql = resolve_language("rust", "serde", "sqlx-mysql")
+        .unwrap()
+        .generate(
+            &m_ir,
+            &TargetConfig {
+                language: "rust".to_string(),
+                out: "./out".to_string(),
+                schema: "serde".to_string(),
+                driver: "sqlx-mysql".to_string(),
+                overrides: std::collections::HashMap::new(),
+            },
+        )
+        .unwrap();
+    let rust_mysql_q = &rust_mysql
+        .iter()
+        .find(|f| f.path == "accounts_queries.rs")
+        .unwrap()
+        .content;
+    assert!(rust_mysql_q.contains("pub handle: Option<String>,"));
+    assert!(rust_mysql_q.contains("tenant_id: i64, email: &str"));
+
+    // SQLite
+    let sqlite_schema = r#"
+CREATE TABLE "accounts" (
+  [tenant_id] INTEGER NOT NULL,
+  [account_id] INTEGER NOT NULL,
+  "email" TEXT NOT NULL UNIQUE,
+  "created_at" DATETIME NOT NULL DEFAULT (datetime('now')),
+  CONSTRAINT "pk_accounts" PRIMARY KEY ([tenant_id], [account_id])
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE "profiles" (
+  [account_id] INTEGER PRIMARY KEY,
+  "handle" TEXT NOT NULL
+) STRICT;
+"#;
+    let sqlite_queries = r#"
+-- name: FindAccountProfile :one
+WITH tenant_accounts AS (
+  SELECT account_id, email FROM accounts WHERE tenant_id = ?
+)
+SELECT ta.account_id, ta.email, p.handle
+FROM tenant_accounts ta
+LEFT JOIN profiles p ON ta.account_id = p.account_id
+WHERE ta.email = ?;
+"#;
+    let sqlite_parser = resolve_parser("sqlite").unwrap();
+    let (s_tables, s_enums) = sqlite_parser.parse_schema(sqlite_schema).unwrap();
+    let s_queries = sqlite_parser
+        .parse_queries(sqlite_queries, &s_tables, &s_enums, "queries/accounts.sql")
+        .unwrap();
+    let s_ir = SqlcxIR {
+        tables: s_tables,
+        queries: s_queries,
+        enums: s_enums,
+    };
+    let ts_sqlite = resolve_language("typescript", "typebox", "better-sqlite3")
+        .unwrap()
+        .generate(
+            &s_ir,
+            &TargetConfig {
+                language: "typescript".to_string(),
+                out: "./out".to_string(),
+                schema: "typebox".to_string(),
+                driver: "better-sqlite3".to_string(),
+                overrides: std::collections::HashMap::new(),
+            },
+        )
+        .unwrap();
+    let ts_sqlite_q = &ts_sqlite
+        .iter()
+        .find(|f| f.path == "accounts.queries.ts")
+        .unwrap()
+        .content;
+    assert!(ts_sqlite_q.contains("handle: string | null;"));
+    assert!(ts_sqlite_q.contains("tenant_id: number;"));
+    assert!(ts_sqlite_q.contains("email: string;"));
+}

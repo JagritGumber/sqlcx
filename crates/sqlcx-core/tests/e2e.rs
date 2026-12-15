@@ -1,5 +1,6 @@
 use sqlcx_core::{
     config::TargetConfig, generator::resolve_language, ir::SqlcxIR, parser::resolve_parser,
+    schema_diff::diff_schema_sql,
 };
 
 const SCHEMA_SQL: &str = include_str!(concat!(
@@ -1167,4 +1168,250 @@ FROM items;
     assert!(go_q.contains("TotalPrice float64"));
     assert!(go_q.contains("AvgPrice *float64"));
     assert!(go_q.contains("ItemExists bool"));
+}
+
+#[test]
+fn window_functions_and_scalar_subqueries_snapshots_all_languages() {
+    let schema = r#"
+CREATE TABLE orgs (
+  id SERIAL PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE sales (
+  id BIGSERIAL PRIMARY KEY,
+  org_id INTEGER NOT NULL REFERENCES orgs(id),
+  amount NUMERIC(10, 2) NOT NULL,
+  note TEXT,
+  settled BOOLEAN NOT NULL DEFAULT true,
+  recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+"#;
+    let queries_sql = r#"
+-- name: OrgSalesLeaderboard :many
+SELECT
+  s.id,
+  ROW_NUMBER() OVER (PARTITION BY s.org_id ORDER BY s.recorded_at DESC) AS row_num,
+  RANK() OVER (PARTITION BY s.org_id ORDER BY s.amount DESC) AS amount_rank,
+  DENSE_RANK() OVER (ORDER BY s.amount DESC) AS dense_rank_val,
+  LAG(s.amount) OVER (PARTITION BY s.org_id ORDER BY s.recorded_at) AS prev_amount,
+  LEAD(s.amount, 1, 0) OVER (PARTITION BY s.org_id ORDER BY s.recorded_at) AS next_amount,
+  FIRST_VALUE(s.recorded_at) OVER (PARTITION BY s.org_id ORDER BY s.recorded_at) AS first_recorded_at,
+  LAST_VALUE(s.note) OVER (PARTITION BY s.org_id ORDER BY s.recorded_at) AS last_note,
+  (SELECT o.slug FROM orgs o WHERE o.id = s.org_id LIMIT 1) AS org_slug,
+  (SELECT COUNT(*) FROM sales s2 WHERE s2.org_id = s.org_id AND s2.settled = $1) AS settled_count
+FROM sales s
+WHERE s.org_id = $2;
+"#;
+
+    let parser = resolve_parser("postgres").unwrap();
+    let (tables, enums) = parser.parse_schema(schema).unwrap();
+    let queries = parser
+        .parse_queries(queries_sql, &tables, &enums, "queries/leaderboard.sql")
+        .unwrap();
+    let ir = SqlcxIR {
+        tables,
+        queries,
+        enums,
+    };
+
+    let targets = [
+        (
+            "typescript",
+            "typebox",
+            "pg",
+            "leaderboard.queries.ts",
+            "window_subquery_ts_pg",
+        ),
+        (
+            "python",
+            "pydantic",
+            "psycopg",
+            "leaderboard_queries.py",
+            "window_subquery_py_psycopg",
+        ),
+        (
+            "go",
+            "structs",
+            "pgx",
+            "leaderboard.queries.go",
+            "window_subquery_go_pgx",
+        ),
+        (
+            "rust",
+            "serde",
+            "sqlx",
+            "leaderboard_queries.rs",
+            "window_subquery_rust_sqlx",
+        ),
+    ];
+
+    for (lang, schema_gen, driver, expected_file, snap_name) in targets {
+        let plugin = resolve_language(lang, schema_gen, driver).unwrap();
+        let files = plugin
+            .generate(
+                &ir,
+                &TargetConfig {
+                    language: lang.to_string(),
+                    out: "./out".to_string(),
+                    schema: schema_gen.to_string(),
+                    driver: driver.to_string(),
+                    overrides: std::collections::HashMap::new(),
+                },
+            )
+            .unwrap();
+        let file = files
+            .iter()
+            .find(|f| f.path == expected_file)
+            .unwrap_or_else(|| panic!("missing {expected_file} for {lang}/{driver}"));
+        insta::assert_snapshot!(snap_name, &file.content);
+    }
+}
+
+#[test]
+fn reserved_keywords_and_batchexec_snapshots_all_languages() {
+    let schema = r#"
+CREATE TABLE "match" (
+  id SERIAL PRIMARY KEY,
+  "type" TEXT NOT NULL,
+  "from" TEXT NOT NULL,
+  "default" TEXT,
+  "range" INTEGER NOT NULL,
+  "self" TEXT NOT NULL
+);
+"#;
+    let queries_sql = r#"
+-- name: Delete :one
+SELECT id, "type", "from", "default", "range", "self"
+FROM "match"
+WHERE "type" = $1 AND "from" = $2 AND "range" = $3 AND "default" = $4;
+
+-- name: InsertMatches :batchexec
+INSERT INTO "match" ("type", "from", "default", "range", "self")
+VALUES ($1, $2, $3, $4, $5);
+"#;
+
+    let parser = resolve_parser("postgres").unwrap();
+    let (tables, enums) = parser.parse_schema(schema).unwrap();
+    let queries = parser
+        .parse_queries(queries_sql, &tables, &enums, "queries/match.sql")
+        .unwrap();
+    let ir = SqlcxIR {
+        tables,
+        queries,
+        enums,
+    };
+
+    let targets = [
+        (
+            "typescript",
+            "typebox",
+            "pg",
+            "match.queries.ts",
+            "reserved_kw_ts_pg",
+        ),
+        (
+            "python",
+            "pydantic",
+            "asyncpg",
+            "models.py",
+            "reserved_kw_py_models",
+        ),
+        (
+            "python",
+            "pydantic",
+            "asyncpg",
+            "match_queries.py",
+            "reserved_kw_py_asyncpg",
+        ),
+        (
+            "go",
+            "structs",
+            "database-sql",
+            "match.queries.go",
+            "reserved_kw_go_database_sql",
+        ),
+        (
+            "rust",
+            "serde",
+            "sqlx",
+            "models.rs",
+            "reserved_kw_rust_models",
+        ),
+        (
+            "rust",
+            "serde",
+            "sqlx",
+            "match_queries.rs",
+            "reserved_kw_rust_sqlx",
+        ),
+    ];
+
+    for (lang, schema_gen, driver, expected_file, snap_name) in targets {
+        let plugin = resolve_language(lang, schema_gen, driver).unwrap();
+        let files = plugin
+            .generate(
+                &ir,
+                &TargetConfig {
+                    language: lang.to_string(),
+                    out: "./out".to_string(),
+                    schema: schema_gen.to_string(),
+                    driver: driver.to_string(),
+                    overrides: std::collections::HashMap::new(),
+                },
+            )
+            .unwrap();
+        let file = files
+            .iter()
+            .find(|f| f.path == expected_file)
+            .unwrap_or_else(|| panic!("missing {expected_file} for {lang}/{driver}"));
+        insta::assert_snapshot!(snap_name, &file.content);
+    }
+}
+
+#[test]
+fn schema_diff_and_migration_plan_golden_snapshots() {
+    let from_sql = r#"
+CREATE TYPE user_status AS ENUM ('active', 'inactive');
+CREATE TYPE legacy_role AS ENUM ('guest', 'member');
+
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  email TEXT NOT NULL,
+  bio TEXT,
+  legacy_token TEXT
+);
+
+CREATE TABLE deprecated_sessions (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER NOT NULL
+);
+"#;
+
+    let to_sql = r#"
+CREATE TYPE user_status AS ENUM ('active', 'inactive', 'suspended');
+CREATE TYPE billing_plan AS ENUM ('free', 'team', 'enterprise');
+
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  email TEXT,
+  bio TEXT NOT NULL,
+  plan billing_plan NOT NULL DEFAULT 'free',
+  points BIGINT NOT NULL
+);
+
+CREATE TABLE workspaces (
+  id SERIAL PRIMARY KEY,
+  owner_id INTEGER NOT NULL,
+  slug TEXT NOT NULL UNIQUE
+);
+"#;
+
+    let diff = diff_schema_sql("postgres", from_sql, to_sql).unwrap();
+    insta::assert_snapshot!("schema_diff_postgres_human", diff.format_human());
+    insta::assert_snapshot!("schema_diff_postgres_sql", diff.format_migration_sql());
+    insta::assert_snapshot!(
+        "schema_diff_postgres_json",
+        serde_json::to_string_pretty(&diff).unwrap()
+    );
 }

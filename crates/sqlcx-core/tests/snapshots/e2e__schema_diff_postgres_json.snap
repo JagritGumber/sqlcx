@@ -1,0 +1,198 @@
+---
+source: crates/sqlcx-core/tests/e2e.rs
+expression: "serde_json::to_string_pretty(&diff).unwrap()"
+---
+{
+  "dialect": "postgres",
+  "hasChanges": true,
+  "summary": {
+    "addedTables": 1,
+    "droppedTables": 1,
+    "alteredTables": 1,
+    "addedEnums": 1,
+    "droppedEnums": 1,
+    "alteredEnums": 1,
+    "statementCount": 10,
+    "hasDestructiveChanges": true
+  },
+  "enums": {
+    "added": [
+      {
+        "name": "billing_plan",
+        "values": [
+          "free",
+          "team",
+          "enterprise"
+        ]
+      }
+    ],
+    "dropped": [
+      "legacy_role"
+    ],
+    "altered": [
+      {
+        "name": "user_status",
+        "fromValues": [
+          "active",
+          "inactive"
+        ],
+        "toValues": [
+          "active",
+          "inactive",
+          "suspended"
+        ],
+        "addedValues": [
+          "suspended"
+        ],
+        "removedValues": [],
+        "reordered": false
+      }
+    ]
+  },
+  "tables": {
+    "added": [
+      {
+        "name": "workspaces",
+        "columns": [
+          {
+            "name": "id",
+            "rawType": "SERIAL",
+            "normalizedType": "serial",
+            "nullable": false,
+            "hasDefault": true
+          },
+          {
+            "name": "owner_id",
+            "rawType": "INTEGER",
+            "normalizedType": "integer",
+            "nullable": false,
+            "hasDefault": false
+          },
+          {
+            "name": "slug",
+            "rawType": "TEXT",
+            "normalizedType": "text",
+            "nullable": false,
+            "hasDefault": false
+          }
+        ],
+        "primaryKey": [
+          "id"
+        ],
+        "uniqueConstraints": [
+          [
+            "slug"
+          ]
+        ]
+      }
+    ],
+    "dropped": [
+      "deprecated_sessions"
+    ],
+    "altered": [
+      {
+        "name": "users",
+        "addedColumns": [
+          {
+            "name": "plan",
+            "rawType": "billing_plan",
+            "normalizedType": "billing_plan",
+            "nullable": false,
+            "hasDefault": true
+          },
+          {
+            "name": "points",
+            "rawType": "BIGINT",
+            "normalizedType": "bigint",
+            "nullable": false,
+            "hasDefault": false
+          }
+        ],
+        "droppedColumns": [
+          "legacy_token"
+        ],
+        "alteredColumns": [
+          {
+            "name": "bio",
+            "nullabilityChange": {
+              "fromNullable": true,
+              "toNullable": false
+            }
+          },
+          {
+            "name": "email",
+            "nullabilityChange": {
+              "fromNullable": false,
+              "toNullable": true
+            }
+          }
+        ],
+        "addedUniqueConstraints": [],
+        "droppedUniqueConstraints": []
+      }
+    ]
+  },
+  "migrationPlan": {
+    "dialect": "postgres",
+    "hasDestructiveChanges": true,
+    "warnings": [
+      "adding NOT NULL column `users.points` without a DEFAULT may fail on non-empty tables",
+      "setting `users.bio` to NOT NULL may fail if existing rows contain NULL values",
+      "dropping column `users.legacy_token` is destructive and will discard column data",
+      "dropping table `deprecated_sessions` is destructive and will delete all table data",
+      "dropping enum `legacy_role` is destructive if columns still reference it"
+    ],
+    "statements": [
+      {
+        "sql": "CREATE TYPE billing_plan AS ENUM ('free', 'team', 'enterprise');",
+        "destructive": false,
+        "description": "Create enum billing_plan"
+      },
+      {
+        "sql": "ALTER TYPE user_status ADD VALUE 'suspended';",
+        "destructive": false,
+        "description": "Add value 'suspended' to enum user_status"
+      },
+      {
+        "sql": "CREATE TABLE workspaces (\n  id SERIAL PRIMARY KEY,\n  owner_id INTEGER NOT NULL,\n  slug TEXT NOT NULL,\n  UNIQUE (slug)\n);",
+        "destructive": false,
+        "description": "Create table workspaces"
+      },
+      {
+        "sql": "ALTER TABLE users ADD COLUMN plan billing_plan NOT NULL;",
+        "destructive": false,
+        "description": "Add column users.plan"
+      },
+      {
+        "sql": "ALTER TABLE users ADD COLUMN points BIGINT NOT NULL;",
+        "destructive": false,
+        "description": "Add column users.points"
+      },
+      {
+        "sql": "ALTER TABLE users ALTER COLUMN bio SET NOT NULL;",
+        "destructive": false,
+        "description": "Make column users.bio NOT NULL"
+      },
+      {
+        "sql": "ALTER TABLE users ALTER COLUMN email DROP NOT NULL;",
+        "destructive": false,
+        "description": "Make column users.email nullable"
+      },
+      {
+        "sql": "ALTER TABLE users DROP COLUMN legacy_token;",
+        "destructive": true,
+        "description": "Drop column users.legacy_token"
+      },
+      {
+        "sql": "DROP TABLE deprecated_sessions;",
+        "destructive": true,
+        "description": "Drop table deprecated_sessions"
+      },
+      {
+        "sql": "DROP TYPE legacy_role;",
+        "destructive": true,
+        "description": "Drop enum legacy_role"
+      }
+    ]
+  }
+}

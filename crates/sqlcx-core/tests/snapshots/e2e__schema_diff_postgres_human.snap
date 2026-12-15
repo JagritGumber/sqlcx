@@ -1,0 +1,55 @@
+---
+source: crates/sqlcx-core/tests/e2e.rs
+expression: diff.format_human()
+---
+Dialect: postgres
+Summary: +1 -1 ~1 tables, +1 -1 ~1 enums, 10 SQL statement(s) [DESTRUCTIVE]
+
+Enums:
+  + billing_plan (free, team, enterprise)
+  - legacy_role
+  ~ user_status (added: suspended)
+
+Tables:
+  + workspaces (id:serial, owner_id:integer, slug:text)
+  - deprecated_sessions
+  ~ users
+      + column plan billing_plan NOT NULL
+      + column points BIGINT NOT NULL
+      - column legacy_token
+      ~ column bio (nullability NULL -> NOT NULL)
+      ~ column email (nullability NOT NULL -> NULL)
+
+Warnings:
+  ! adding NOT NULL column `users.points` without a DEFAULT may fail on non-empty tables
+  ! setting `users.bio` to NOT NULL may fail if existing rows contain NULL values
+  ! dropping column `users.legacy_token` is destructive and will discard column data
+  ! dropping table `deprecated_sessions` is destructive and will delete all table data
+  ! dropping enum `legacy_role` is destructive if columns still reference it
+
+Migration Plan:
+  -- Create enum billing_plan
+  CREATE TYPE billing_plan AS ENUM ('free', 'team', 'enterprise');
+  -- Add value 'suspended' to enum user_status
+  ALTER TYPE user_status ADD VALUE 'suspended';
+  -- Create table workspaces
+  CREATE TABLE workspaces (
+    id SERIAL PRIMARY KEY,
+    owner_id INTEGER NOT NULL,
+    slug TEXT NOT NULL,
+    UNIQUE (slug)
+  );
+  -- Add column users.plan
+  ALTER TABLE users ADD COLUMN plan billing_plan NOT NULL;
+  -- Add column users.points
+  ALTER TABLE users ADD COLUMN points BIGINT NOT NULL;
+  -- Make column users.bio NOT NULL
+  ALTER TABLE users ALTER COLUMN bio SET NOT NULL;
+  -- Make column users.email nullable
+  ALTER TABLE users ALTER COLUMN email DROP NOT NULL;
+  -- Drop column users.legacy_token [destructive]
+  ALTER TABLE users DROP COLUMN legacy_token;
+  -- Drop table deprecated_sessions [destructive]
+  DROP TABLE deprecated_sessions;
+  -- Drop enum legacy_role [destructive]
+  DROP TYPE legacy_role;

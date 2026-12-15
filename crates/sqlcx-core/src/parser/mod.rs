@@ -202,6 +202,18 @@ pub(crate) fn build_params(
         .collect()
 }
 
+pub(crate) fn apply_column_annotations(col: &mut ColumnDef, comment: &str, col_line: &str) {
+    let combined = format!("{comment}\n{col_line}");
+    let (_, ann) = extract_annotations(&combined);
+    if let Some(values) = ann.enums.get(&col.name) {
+        col.sql_type.category = SqlTypeCategory::Enum;
+        col.sql_type.enum_values = Some(values.clone());
+    }
+    if let Some(shape) = ann.json_shapes.get(&col.name) {
+        col.sql_type.json_shape = Some(shape.clone());
+    }
+}
+
 pub(crate) fn make_unknown_column(name: &str) -> ColumnDef {
     ColumnDef {
         name: name.to_string(),

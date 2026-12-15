@@ -3,13 +3,12 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::annotations::extract_annotations;
 use crate::error::Result;
 use crate::ir::{ColumnDef, EnumDef, QueryDef, SqlType, SqlTypeCategory, TableDef};
 use crate::parser::joins::{has_outer_join, resolve_multi_table_columns};
 use crate::parser::{
-    DatabaseParser, build_params, ensure_supported_select_expr, make_unknown_column,
-    split_column_defs, split_query_blocks,
+    DatabaseParser, apply_column_annotations, build_params, ensure_supported_select_expr,
+    make_unknown_column, split_column_defs, split_query_blocks,
 };
 
 // ── Static regex patterns ────────────────────────────────────────────────────
@@ -321,14 +320,7 @@ fn parse_schema_tables(sql: &str) -> Vec<TableDef> {
 
             // Apply annotations from comment above this column
             if let Some(comment) = comment_map.get(&i) {
-                let (_, ann) = extract_annotations(comment);
-                if let Some(values) = ann.enums.get(&parsed.col.name) {
-                    parsed.col.sql_type.category = SqlTypeCategory::Enum;
-                    parsed.col.sql_type.enum_values = Some(values.clone());
-                }
-                if let Some(shape) = ann.json_shapes.get(&parsed.col.name) {
-                    parsed.col.sql_type.json_shape = Some(shape.clone());
-                }
+                apply_column_annotations(&mut parsed.col, comment, trimmed);
             }
 
             if parsed.is_pk {
@@ -741,5 +733,36 @@ mod tests {
             .parse_queries(sql, &tables, &enums, "q.sql")
             .unwrap_err();
         assert!(err.to_string().contains("v1.1 supports INNER JOIN only"));
+    }
+
+    #[test]
+    fn parses_inline_enum_and_json_annotations_with_backticks() {
+        let parser = MySqlParser::new();
+        let schema = r#"
+CREATE TABLE articles (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  -- @enum("draft", "published")
+  `status` VARCHAR(32) NOT NULL,
+  -- @json({ enabled: boolean })
+  `settings` JSON
+);
+"#;
+        let (tables, _) = parser.parse_schema(schema).unwrap();
+        let status = tables[0]
+            .columns
+            .iter()
+            .find(|c| c.name == "status")
+            .unwrap();
+        assert_eq!(status.sql_type.category, SqlTypeCategory::Enum);
+        assert_eq!(
+            status.sql_type.enum_values,
+            Some(vec!["draft".to_string(), "published".to_string()])
+        );
+        let settings = tables[0]
+            .columns
+            .iter()
+            .find(|c| c.name == "settings")
+            .unwrap();
+        assert!(settings.sql_type.json_shape.is_some());
     }
 }

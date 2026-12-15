@@ -3,13 +3,12 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::annotations::extract_annotations;
 use crate::error::Result;
 use crate::ir::{ColumnDef, EnumDef, QueryDef, SqlType, SqlTypeCategory, TableDef};
 use crate::parser::joins::{has_outer_join, resolve_multi_table_columns};
 use crate::parser::{
-    DatabaseParser, build_params, ensure_supported_select_expr, make_unknown_column,
-    split_column_defs, split_query_blocks,
+    DatabaseParser, apply_column_annotations, build_params, ensure_supported_select_expr,
+    make_unknown_column, split_column_defs, split_query_blocks,
 };
 
 // ── Static regex patterns ────────────────────────────────────────────────────
@@ -314,14 +313,7 @@ fn parse_schema_tables(sql: &str, enum_names: &HashSet<String>) -> Vec<TableDef>
 
             // Apply annotations from comment above this column
             if let Some(comment) = comment_map.get(&i) {
-                let (_, ann) = extract_annotations(comment);
-                if let Some(values) = ann.enums.get(&parsed.col.name) {
-                    parsed.col.sql_type.category = SqlTypeCategory::Enum;
-                    parsed.col.sql_type.enum_values = Some(values.clone());
-                }
-                if let Some(shape) = ann.json_shapes.get(&parsed.col.name) {
-                    parsed.col.sql_type.json_shape = Some(shape.clone());
-                }
+                apply_column_annotations(&mut parsed.col, comment, trimmed);
             }
 
             if parsed.is_pk {
@@ -883,5 +875,42 @@ mod tests {
         assert_eq!(queries[0].returns.len(), 1);
         assert_eq!(queries[0].returns[0].name, "id");
         assert_eq!(queries[0].returns[0].source_table, None);
+    }
+
+    #[test]
+    fn parses_inline_enum_and_json_column_annotations() {
+        let parser = PostgresParser::new();
+        let schema = r#"
+CREATE TABLE articles (
+  id SERIAL PRIMARY KEY,
+  -- @enum("draft", "published", "archived")
+  status TEXT NOT NULL DEFAULT 'draft',
+  -- @json({ theme: string, tags: string[], count: number? })
+  metadata JSONB
+);
+"#;
+        let (tables, _) = parser.parse_schema(schema).unwrap();
+        assert_eq!(tables.len(), 1);
+        let status = tables[0]
+            .columns
+            .iter()
+            .find(|c| c.name == "status")
+            .unwrap();
+        assert_eq!(status.sql_type.category, SqlTypeCategory::Enum);
+        assert_eq!(
+            status.sql_type.enum_values,
+            Some(vec![
+                "draft".to_string(),
+                "published".to_string(),
+                "archived".to_string()
+            ])
+        );
+
+        let metadata = tables[0]
+            .columns
+            .iter()
+            .find(|c| c.name == "metadata")
+            .unwrap();
+        assert!(metadata.sql_type.json_shape.is_some());
     }
 }

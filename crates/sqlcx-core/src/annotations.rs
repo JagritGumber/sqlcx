@@ -48,14 +48,21 @@ static ENUM_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""([^"]*?)
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// Returns the first word of the first non-empty, non-comment line after `start`.
+/// Returns the first word of the first non-empty, non-comment line after `start`,
+/// stripping SQL identifier quotes (`"`, `` ` ``, `[...]`).
 fn find_next_column_name<'a>(lines: &[&'a str], start: usize) -> Option<&'a str> {
     for line in lines.iter().skip(start) {
         let t = line.trim();
         if t.is_empty() || t.starts_with("--") {
             continue;
         }
-        return t.split_whitespace().next();
+        let token = t
+            .split_whitespace()
+            .next()?
+            .trim_matches(|c| matches!(c, '`' | '"' | '[' | ']'));
+        if !token.is_empty() {
+            return Some(token);
+        }
     }
     None
 }
@@ -305,9 +312,12 @@ pub fn extract_annotations(sql: &str) -> (String, Annotations) {
 
         // Param override: -- @param $1 name
         if let Some(cap) = p_re.captures(trimmed) {
-            let idx: u32 = cap[1].parse().unwrap_or(0);
-            let name = cap[2].to_string();
-            annotations.param_overrides.insert(idx, name);
+            if let Ok(idx) = cap[1].parse::<u32>()
+                && idx > 0
+            {
+                let name = cap[2].to_string();
+                annotations.param_overrides.insert(idx, name);
+            }
             i += 1;
             continue;
         }
@@ -468,5 +478,28 @@ mod tests {
         assert_eq!(cleaned, "");
         assert!(ann.query_header.is_none());
         assert!(ann.enums.is_empty());
+    }
+
+    #[test]
+    fn quoted_column_names_attach_enum_and_json() {
+        let sql = "-- @enum(\"open\", \"closed\")\n`status` VARCHAR(32) NOT NULL\n-- @json({ count: number })\n\"meta\" JSONB\n-- @enum(\"a\", \"b\")\n[kind] TEXT";
+        let (_, ann) = extract_annotations(sql);
+        assert_eq!(
+            ann.enums.get("status"),
+            Some(&vec!["open".to_string(), "closed".to_string()])
+        );
+        assert!(ann.json_shapes.contains_key("meta"));
+        assert_eq!(
+            ann.enums.get("kind"),
+            Some(&vec!["a".to_string(), "b".to_string()])
+        );
+    }
+
+    #[test]
+    fn param_zero_override_is_ignored() {
+        let sql = "-- @param $0 invalid\n-- @param $1 valid_id\nSELECT 1;";
+        let (_, ann) = extract_annotations(sql);
+        assert!(!ann.param_overrides.contains_key(&0));
+        assert_eq!(ann.param_overrides.get(&1), Some(&"valid_id".to_string()));
     }
 }

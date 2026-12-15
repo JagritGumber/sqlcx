@@ -5,11 +5,12 @@ use regex::Regex;
 
 use crate::error::Result;
 use crate::ir::{ColumnDef, EnumDef, QueryDef, SqlType, SqlTypeCategory, TableDef};
+use crate::parser::cte::resolve_cte_context;
 use crate::parser::joins::{parse_join_clauses, resolve_select_columns};
 use crate::parser::{
-    DatabaseParser, InferredParamCol, apply_column_annotations, build_params,
-    extract_insert_cols_and_values, mask_sql_string_literals, split_column_defs,
-    split_query_blocks,
+    DatabaseParser, apply_column_annotations, build_params, extract_qmark_positions,
+    find_from_table_in_sql, infer_qmark_param_columns_in_span, mask_sql_string_literals,
+    merge_inferred_params, resolve_inferred_param_types, split_column_defs, split_query_blocks,
 };
 
 // ── Static regex patterns ────────────────────────────────────────────────────
@@ -67,17 +68,6 @@ static TABLE_RE_FALLBACK: LazyLock<Regex> = LazyLock::new(|| {
 
 static TABLE_PK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^PRIMARY\s+KEY\s*\(\s*([\w\s,`]+)\s*\)").unwrap());
-
-static WHERE_PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:(\w+)\s*\(\s*(?:`?(\w+)`?\.)?`?(\w+)`?\s*\)|(?:`?(\w+)`?\.)?`?(\w+)`?)\s*(?:=|!=|<>|<=?|>=?|(?:NOT\s+)?(?:I?LIKE|IN|IS))\s*\?",
-    )
-    .unwrap()
-});
-
-static FROM_TABLE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:FROM|INTO|UPDATE)\s+(?:[`"]?\w+[`"]?\.)?[`"]?(\w+)[`"]?"#).unwrap()
-});
 
 // ── Type mapping ─────────────────────────────────────────────────────────────
 
@@ -340,81 +330,8 @@ fn parse_schema_tables(sql: &str) -> Vec<TableDef> {
 // ── Query parsing ────────────────────────────────────────────────────────────
 
 /// Count `?` placeholders left-to-right (outside string literals), returning 1-based indices.
-fn extract_param_indices(sql: &str) -> Vec<u32> {
-    let masked = mask_sql_string_literals(sql);
-    let mut count = 0u32;
-    let mut indices = Vec::new();
-    for ch in masked.chars() {
-        if ch == '?' {
-            count += 1;
-            indices.push(count);
-        }
-    }
-    indices
-}
-
-/// For MySQL `?` placeholders, infer which column each `?` maps to.
-fn infer_param_columns(sql: &str) -> HashMap<u32, InferredParamCol> {
-    let masked = mask_sql_string_literals(sql);
-    let mut result = HashMap::new();
-
-    // INSERT pattern: supports literals and function calls alongside `?` in VALUES
-    if let Some((cols, values)) = extract_insert_cols_and_values(&masked) {
-        let mut idx = 0u32;
-        for (i, val_expr) in values.iter().enumerate() {
-            for ch in val_expr.chars() {
-                if ch == '?' {
-                    idx += 1;
-                    if let Some(col) = cols.get(i) {
-                        result.insert(idx, InferredParamCol::new(None, col.clone()));
-                    }
-                }
-            }
-        }
-        return result;
-    }
-
-    // WHERE/SET pattern: col = ? or alias.col = ? or FUNC(alias.col) = ?
-    let sql_keywords: std::collections::HashSet<&str> = [
-        "not", "and", "or", "where", "set", "when", "then", "else", "case", "between", "exists",
-        "any", "all", "some", "having",
-    ]
-    .into_iter()
-    .collect();
-
-    // Track byte positions of `?` outside string literals to compute 1-based index
-    let mut question_positions: Vec<usize> = Vec::new();
-    for (i, ch) in masked.char_indices() {
-        if ch == '?' {
-            question_positions.push(i);
-        }
-    }
-
-    for cap in WHERE_PARAM_RE.captures_iter(&masked) {
-        let match_end = cap.get(0).unwrap().end();
-        let q_pos = match_end - 1;
-        if let Some(idx_0based) = question_positions.iter().position(|&p| p == q_pos) {
-            let idx = (idx_0based + 1) as u32;
-            if cap.get(1).is_some() && cap.get(3).is_some() {
-                let qualifier = cap.get(2).map(|m| m.as_str().to_lowercase());
-                result.insert(idx, InferredParamCol::new(qualifier, cap[3].to_lowercase()));
-            } else if let Some(m) = cap.get(5) {
-                let word = m.as_str().to_lowercase();
-                if !sql_keywords.contains(word.as_str()) {
-                    let qualifier = cap.get(4).map(|q| q.as_str().to_lowercase());
-                    result.insert(idx, InferredParamCol::new(qualifier, word));
-                }
-            }
-        }
-    }
-
-    result
-}
-
-fn find_from_table<'a>(sql: &str, tables: &'a [TableDef]) -> Option<&'a TableDef> {
-    let cap = FROM_TABLE_RE.captures(sql)?;
-    let table_name = cap[1].to_lowercase();
-    tables.iter().find(|t| t.name == table_name)
+fn extract_param_indices(question_positions: &[usize]) -> Vec<u32> {
+    (1..=question_positions.len() as u32).collect()
 }
 
 fn resolve_return_columns(
@@ -461,10 +378,49 @@ impl DatabaseParser for MySqlParser {
         let mut queries = Vec::new();
 
         for block in blocks {
-            let table = find_from_table(&block.sql, tables);
-            let alias_map = parse_join_clauses(&block.sql, tables, source_file).ok();
-            let param_indices = extract_param_indices(&block.sql);
-            let inferred_cols = infer_param_columns(&block.sql);
+            let cte_res = resolve_cte_context(&block.sql, tables, source_file, false)?;
+            let (effective_tables, main_start): (&[TableDef], usize) = match &cte_res {
+                Some(res) => (&res.effective_tables, res.main_start),
+                None => (tables, 0),
+            };
+            let main_sql = &block.sql[main_start..];
+
+            let masked_full = mask_sql_string_literals(&block.sql);
+            let question_positions = extract_qmark_positions(&masked_full);
+            let param_indices = extract_param_indices(&question_positions);
+
+            let table = find_from_table_in_sql(main_sql, effective_tables);
+            let alias_map = parse_join_clauses(main_sql, effective_tables, source_file).ok();
+
+            let mut inferred_cols = HashMap::new();
+            if let Some(res) = &cte_res {
+                for (start, end, scope_tables) in &res.cte_scopes {
+                    let cte_sql = &block.sql[*start..*end];
+                    let cte_table = find_from_table_in_sql(cte_sql, scope_tables);
+                    let cte_alias_map = parse_join_clauses(cte_sql, scope_tables, source_file).ok();
+                    let mut cte_inferred = infer_qmark_param_columns_in_span(
+                        &masked_full,
+                        *start,
+                        *end,
+                        &question_positions,
+                    );
+                    resolve_inferred_param_types(
+                        &mut cte_inferred,
+                        cte_table,
+                        cte_alias_map.as_ref(),
+                    );
+                    merge_inferred_params(&mut inferred_cols, cte_inferred);
+                }
+            }
+            let mut main_inferred = infer_qmark_param_columns_in_span(
+                &masked_full,
+                main_start,
+                block.sql.len(),
+                &question_positions,
+            );
+            resolve_inferred_param_types(&mut main_inferred, table, alias_map.as_ref());
+            merge_inferred_params(&mut inferred_cols, main_inferred);
+
             let params = build_params(
                 &block.comments,
                 table,
@@ -472,7 +428,7 @@ impl DatabaseParser for MySqlParser {
                 param_indices,
                 inferred_cols,
             );
-            let returns = resolve_return_columns(&block.sql, table, tables, source_file)?;
+            let returns = resolve_return_columns(main_sql, table, effective_tables, source_file)?;
 
             let clean_sql = block
                 .sql
@@ -760,5 +716,31 @@ CREATE TABLE articles (
             queries[0].params[0].sql_type.category,
             SqlTypeCategory::String
         );
+    }
+
+    #[test]
+    fn cte_infers_columns_and_positional_params_across_scopes() {
+        let parser = MySqlParser::new();
+        let (tables, enums) = parser.parse_schema(join_schema()).unwrap();
+        let sql = r#"
+-- name: FindByCte :many
+WITH named_users AS (
+  SELECT id, name, org_id FROM users WHERE name = ?
+)
+SELECT nu.id AS user_id, nu.name, o.slug
+FROM named_users nu
+LEFT JOIN orgs o ON nu.org_id = o.id
+WHERE o.slug = ?;
+"#;
+        let queries = parser.parse_queries(sql, &tables, &enums, "q.sql").unwrap();
+        let q = &queries[0];
+        assert_eq!(q.returns.len(), 3);
+        assert!(!q.returns[0].nullable);
+        assert!(q.returns[2].nullable);
+        assert_eq!(q.params.len(), 2);
+        assert_eq!(q.params[0].name, "name");
+        assert_eq!(q.params[0].sql_type.category, SqlTypeCategory::String);
+        assert_eq!(q.params[1].name, "slug");
+        assert_eq!(q.params[1].sql_type.category, SqlTypeCategory::String);
     }
 }

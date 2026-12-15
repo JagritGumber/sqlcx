@@ -1,3 +1,4 @@
+pub mod cte;
 pub mod joins;
 pub mod mysql;
 pub mod postgres;
@@ -55,7 +56,21 @@ static QUERY_HEADER_RE: LazyLock<Regex> =
 
 static INSERT_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?is)\bINSERT\s+INTO\s+[`"\[]?\w+[`"\]]?\s*\(\s*([\w\s,`"\[\]]+)\s*\)\s*VALUES\s*\("#,
+        r#"(?is)\bINSERT\s+INTO\s+(?:[`"\[]?\w+[`"\]]?\.)?[`"\[]?\w+[`"\]]?\s*\(\s*([\w\s,`"\[\]]+)\s*\)\s*VALUES\s*\("#,
+    )
+    .unwrap()
+});
+
+static SHARED_FROM_TABLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:FROM|INTO|UPDATE)\s+(?:[`"\[]?\w+[`"\]]?\.)?[`"\[]?(\w+)[`"\]]?"#).unwrap()
+});
+
+static SHARED_RETURNING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bRETURNING\s+([\s\S]+?)(?:;?\s*)$").unwrap());
+
+static SHARED_QMARK_WHERE_PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?:(\w+)\s*\(\s*(?:[`"\[]?(\w+)[`"\]]?\.)?[`"\[]?(\w+)[`"\]]?\s*\)|(?:[`"\[]?(\w+)[`"\]]?\.)?[`"\[]?(\w+)[`"\]]?)\s*(?:=|!=|<>|<=?|>=?|(?:NOT\s+)?(?:I?LIKE|IN|IS))\s*\?"#,
     )
     .unwrap()
 });
@@ -94,19 +109,15 @@ pub(crate) fn mask_sql_string_literals(sql: &str) -> String {
     out
 }
 
-/// Extract column list and per-value expression list from an `INSERT INTO tbl (cols) VALUES (...)`
-/// statement, supporting arbitrary expressions (functions, literals, nested parens) inside VALUES.
-pub(crate) fn extract_insert_cols_and_values(
-    masked_sql: &str,
-) -> Option<(Vec<String>, Vec<String>)> {
+pub(crate) type InsertValueSpans = (Vec<String>, Vec<(usize, String)>);
+
+/// Extract column list, per-value expressions, and the byte start offset of
+/// each value expression (relative to `masked_sql`) from an `INSERT INTO tbl (cols) VALUES (...)`.
+pub(crate) fn extract_insert_cols_and_value_spans(masked_sql: &str) -> Option<InsertValueSpans> {
     let cap = INSERT_HEADER_RE.captures(masked_sql)?;
     let cols: Vec<String> = cap[1]
         .split(',')
-        .map(|s| {
-            s.trim()
-                .trim_matches(|c| matches!(c, '`' | '"' | '[' | ']'))
-                .to_lowercase()
-        })
+        .map(|s| strip_ident_quotes(s).to_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
 
@@ -129,19 +140,216 @@ pub(crate) fn extract_insert_cols_and_values(
     }
 
     let values_body = &tail[..end_offset?];
-    let values = split_column_defs(values_body);
-    Some((cols, values))
+    let mut parts = Vec::new();
+    let mut part_start = 0usize;
+    let mut d = 0i32;
+    for (idx, ch) in values_body.char_indices() {
+        match ch {
+            '(' => d += 1,
+            ')' => d -= 1,
+            ',' if d == 0 => {
+                let slice = &values_body[part_start..idx];
+                let trimmed = slice.trim();
+                if !trimmed.is_empty() {
+                    let lead = slice.len() - slice.trim_start().len();
+                    parts.push((values_start + part_start + lead, trimmed.to_string()));
+                }
+                part_start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let slice = &values_body[part_start..];
+    let trimmed = slice.trim();
+    if !trimmed.is_empty() {
+        let lead = slice.len() - slice.trim_start().len();
+        parts.push((values_start + part_start + lead, trimmed.to_string()));
+    }
+    Some((cols, parts))
+}
+
+/// Extract column list and per-value expression list from an `INSERT INTO tbl (cols) VALUES (...)`
+/// statement, supporting arbitrary expressions (functions, literals, nested parens) inside VALUES.
+pub(crate) fn extract_insert_cols_and_values(
+    masked_sql: &str,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let (cols, spans) = extract_insert_cols_and_value_spans(masked_sql)?;
+    Some((cols, spans.into_iter().map(|(_, v)| v).collect()))
+}
+
+pub(crate) fn find_from_table_in_sql<'a>(
+    sql: &str,
+    tables: &'a [TableDef],
+) -> Option<&'a TableDef> {
+    let masked = mask_sql_string_literals(sql);
+    let cap = SHARED_FROM_TABLE_RE.captures(&masked)?;
+    let table_name = cap[1].to_lowercase();
+    tables.iter().rev().find(|t| t.name == table_name)
+}
+
+pub(crate) fn resolve_returning_columns_in_sql(
+    sql: &str,
+    table: Option<&TableDef>,
+) -> Option<Vec<ColumnDef>> {
+    let cap = SHARED_RETURNING_RE.captures(sql)?;
+    let cols_part = cap[1].trim();
+
+    if cols_part == "*" {
+        return Some(table.map(|t| t.columns.clone()).unwrap_or_default());
+    }
+
+    let table = table?;
+    Some(
+        cols_part
+            .split(',')
+            .map(|s| {
+                let expr_lower = s.trim().to_lowercase();
+                if let Some(alias_cap) = SHARED_ALIAS_RE.captures(&expr_lower) {
+                    let actual = &alias_cap[1];
+                    let alias = alias_cap[2].to_string();
+                    table
+                        .columns
+                        .iter()
+                        .find(|c| c.name == actual)
+                        .map(|c| {
+                            let mut col = c.clone();
+                            col.alias = Some(alias);
+                            col
+                        })
+                        .unwrap_or_else(|| make_unknown_column(actual))
+                } else {
+                    let name = strip_ident_quotes(&expr_lower);
+                    table
+                        .columns
+                        .iter()
+                        .find(|c| c.name == name)
+                        .cloned()
+                        .unwrap_or_else(|| make_unknown_column(name))
+                }
+            })
+            .collect(),
+    )
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct InferredParamCol {
     pub qualifier: Option<String>,
     pub column: String,
+    pub resolved_type: Option<SqlType>,
 }
 
 impl InferredParamCol {
     pub(crate) fn new(qualifier: Option<String>, column: String) -> Self {
-        Self { qualifier, column }
+        Self {
+            qualifier,
+            column,
+            resolved_type: None,
+        }
+    }
+}
+
+pub(crate) fn resolve_inferred_param_types(
+    inferred: &mut HashMap<u32, InferredParamCol>,
+    table: Option<&TableDef>,
+    alias_map: Option<&AliasMap<'_>>,
+) {
+    for inf in inferred.values_mut() {
+        if inf.resolved_type.is_some() {
+            continue;
+        }
+        let target_table = inf
+            .qualifier
+            .as_deref()
+            .and_then(|q| alias_map.and_then(|m| m.lookup(q)))
+            .or(table);
+        if let Some(col) =
+            target_table.and_then(|t| t.columns.iter().find(|c| c.name == inf.column))
+        {
+            inf.resolved_type = Some(col.sql_type.clone());
+        }
+    }
+}
+
+static SHARED_ALIAS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)^[`"\[]?(\w+)[`"\]]?\s+as\s+[`"\[]?(\w+)[`"\]]?$"#).unwrap()
+});
+
+pub(crate) fn extract_qmark_positions(masked_sql: &str) -> Vec<usize> {
+    masked_sql
+        .char_indices()
+        .filter_map(|(i, ch)| (ch == '?').then_some(i))
+        .collect()
+}
+
+pub(crate) fn infer_qmark_param_columns_in_span(
+    masked_full: &str,
+    span_start: usize,
+    span_end: usize,
+    question_positions: &[usize],
+) -> HashMap<u32, InferredParamCol> {
+    let scope_masked = &masked_full[span_start..span_end];
+    let mut result = HashMap::new();
+
+    if let Some((cols, val_spans)) = extract_insert_cols_and_value_spans(scope_masked) {
+        for (i, (val_offset, val_expr)) in val_spans.iter().enumerate() {
+            if let Some(col) = cols.get(i) {
+                for (local_pos, ch) in val_expr.char_indices() {
+                    if ch == '?' {
+                        let global_pos = span_start + val_offset + local_pos;
+                        if let Some(idx_0based) =
+                            question_positions.iter().position(|&p| p == global_pos)
+                        {
+                            result.insert(
+                                (idx_0based + 1) as u32,
+                                InferredParamCol::new(None, col.clone()),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    let sql_keywords: std::collections::HashSet<&str> = [
+        "not", "and", "or", "where", "set", "when", "then", "else", "case", "between", "exists",
+        "any", "all", "some", "having",
+    ]
+    .into_iter()
+    .collect();
+
+    for cap in SHARED_QMARK_WHERE_PARAM_RE.captures_iter(scope_masked) {
+        let match_end = cap.get(0).unwrap().end();
+        let global_q_pos = span_start + match_end - 1;
+        if let Some(idx_0based) = question_positions.iter().position(|&p| p == global_q_pos) {
+            let idx = (idx_0based + 1) as u32;
+            if cap.get(1).is_some() && cap.get(3).is_some() {
+                let qualifier = cap.get(2).map(|m| m.as_str().to_lowercase());
+                result.insert(idx, InferredParamCol::new(qualifier, cap[3].to_lowercase()));
+            } else if let Some(m) = cap.get(5) {
+                let word = m.as_str().to_lowercase();
+                if !sql_keywords.contains(word.as_str()) {
+                    let qualifier = cap.get(4).map(|q| q.as_str().to_lowercase());
+                    result.insert(idx, InferredParamCol::new(qualifier, word));
+                }
+            }
+        }
+    }
+
+    result
+}
+
+pub(crate) fn merge_inferred_params(
+    target: &mut HashMap<u32, InferredParamCol>,
+    incoming: HashMap<u32, InferredParamCol>,
+) {
+    for (idx, inf) in incoming {
+        match target.get(&idx) {
+            Some(existing) if existing.resolved_type.is_some() => {}
+            _ => {
+                target.insert(idx, inf);
+            }
+        }
     }
 }
 
@@ -308,15 +516,19 @@ pub(crate) fn build_params(
         .map(|(i, &idx)| {
             let inferred = inferred_cols.get(&idx);
             let sql_type = if let Some(inf) = inferred {
-                let target_table = inf
-                    .qualifier
-                    .as_deref()
-                    .and_then(|q| alias_map.and_then(|m| m.lookup(q)))
-                    .or(table);
-                target_table
-                    .and_then(|tbl| tbl.columns.iter().find(|c| c.name == inf.column))
-                    .map(|c| c.sql_type.clone())
-                    .unwrap_or_else(make_unknown_type)
+                if let Some(resolved) = &inf.resolved_type {
+                    resolved.clone()
+                } else {
+                    let target_table = inf
+                        .qualifier
+                        .as_deref()
+                        .and_then(|q| alias_map.and_then(|m| m.lookup(q)))
+                        .or(table);
+                    target_table
+                        .and_then(|tbl| tbl.columns.iter().find(|c| c.name == inf.column))
+                        .map(|c| c.sql_type.clone())
+                        .unwrap_or_else(make_unknown_type)
+                }
             } else {
                 make_unknown_type()
             };

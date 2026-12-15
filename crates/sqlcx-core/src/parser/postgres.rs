@@ -5,10 +5,12 @@ use regex::Regex;
 
 use crate::error::Result;
 use crate::ir::{ColumnDef, EnumDef, QueryDef, SqlType, SqlTypeCategory, TableDef};
+use crate::parser::cte::resolve_cte_context;
 use crate::parser::joins::{parse_join_clauses, resolve_select_columns};
 use crate::parser::{
     DatabaseParser, InferredParamCol, apply_column_annotations, build_params,
-    extract_insert_cols_and_values, make_unknown_column, mask_sql_string_literals,
+    extract_insert_cols_and_values, find_from_table_in_sql, mask_sql_string_literals,
+    merge_inferred_params, resolve_inferred_param_types, resolve_returning_columns_in_sql,
     split_column_defs, split_query_blocks,
 };
 
@@ -57,15 +59,6 @@ static WHERE_PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
-
-static FROM_TABLE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)(?:FROM|INTO|UPDATE)\s+(?:"?\w+"?\.)?"?(\w+)"?"#).unwrap());
-
-static RETURNING_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bRETURNING\s+([\s\S]+?)(?:;?\s*)$").unwrap());
-
-static ALIAS_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)^"?(\w+)"?\s+as\s+"?(\w+)"?$"#).unwrap());
 
 // ── Type mapping ─────────────────────────────────────────────────────────────
 
@@ -430,52 +423,6 @@ fn infer_param_columns(sql: &str) -> HashMap<u32, InferredParamCol> {
     result
 }
 
-fn find_from_table<'a>(sql: &str, tables: &'a [TableDef]) -> Option<&'a TableDef> {
-    let cap = FROM_TABLE_RE.captures(sql)?;
-    let table_name = cap[1].to_lowercase();
-    tables.iter().find(|t| t.name == table_name)
-}
-
-fn resolve_returning_columns(sql: &str, table: Option<&TableDef>) -> Option<Vec<ColumnDef>> {
-    let cap = RETURNING_RE.captures(sql)?;
-    let cols_part = cap[1].trim();
-
-    if cols_part == "*" {
-        return Some(table.map(|t| t.columns.clone()).unwrap_or_default());
-    }
-
-    let table = table?;
-    Some(
-        cols_part
-            .split(',')
-            .map(|s| {
-                let expr_lower = s.trim().to_lowercase();
-                if let Some(alias_cap) = ALIAS_RE.captures(&expr_lower) {
-                    let actual = &alias_cap[1];
-                    let alias = alias_cap[2].to_string();
-                    table
-                        .columns
-                        .iter()
-                        .find(|c| c.name == actual)
-                        .map(|c| {
-                            let mut col = c.clone();
-                            col.alias = Some(alias);
-                            col
-                        })
-                        .unwrap_or_else(|| make_unknown_column(actual))
-                } else {
-                    table
-                        .columns
-                        .iter()
-                        .find(|c| c.name == expr_lower)
-                        .cloned()
-                        .unwrap_or_else(|| make_unknown_column(&expr_lower))
-                }
-            })
-            .collect(),
-    )
-}
-
 fn resolve_return_columns(
     sql: &str,
     table: Option<&TableDef>,
@@ -483,7 +430,7 @@ fn resolve_return_columns(
     source_file: &str,
 ) -> Result<Vec<ColumnDef>> {
     // Check RETURNING clause first
-    if let Some(returning) = resolve_returning_columns(sql, table) {
+    if let Some(returning) = resolve_returning_columns_in_sql(sql, table) {
         return Ok(returning);
     }
 
@@ -526,10 +473,35 @@ impl DatabaseParser for PostgresParser {
         let mut queries = Vec::new();
 
         for block in blocks {
-            let table = find_from_table(&block.sql, tables);
-            let alias_map = parse_join_clauses(&block.sql, tables, source_file).ok();
+            let cte_res = resolve_cte_context(&block.sql, tables, source_file, true)?;
+            let (effective_tables, main_sql): (&[TableDef], &str) = match &cte_res {
+                Some(res) => (&res.effective_tables, &block.sql[res.main_start..]),
+                None => (tables, &block.sql),
+            };
+
+            let table = find_from_table_in_sql(main_sql, effective_tables);
+            let alias_map = parse_join_clauses(main_sql, effective_tables, source_file).ok();
             let param_indices = extract_param_indices(&block.sql);
-            let inferred_cols = infer_param_columns(&block.sql);
+
+            let mut inferred_cols = HashMap::new();
+            if let Some(res) = &cte_res {
+                for (start, end, scope_tables) in &res.cte_scopes {
+                    let cte_sql = &block.sql[*start..*end];
+                    let cte_table = find_from_table_in_sql(cte_sql, scope_tables);
+                    let cte_alias_map = parse_join_clauses(cte_sql, scope_tables, source_file).ok();
+                    let mut cte_inferred = infer_param_columns(cte_sql);
+                    resolve_inferred_param_types(
+                        &mut cte_inferred,
+                        cte_table,
+                        cte_alias_map.as_ref(),
+                    );
+                    merge_inferred_params(&mut inferred_cols, cte_inferred);
+                }
+            }
+            let mut main_inferred = infer_param_columns(main_sql);
+            resolve_inferred_param_types(&mut main_inferred, table, alias_map.as_ref());
+            merge_inferred_params(&mut inferred_cols, main_inferred);
+
             let params = build_params(
                 &block.comments,
                 table,
@@ -537,7 +509,7 @@ impl DatabaseParser for PostgresParser {
                 param_indices,
                 inferred_cols,
             );
-            let returns = resolve_return_columns(&block.sql, table, tables, source_file)?;
+            let returns = resolve_return_columns(main_sql, table, effective_tables, source_file)?;
 
             let clean_sql = block
                 .sql
@@ -1014,5 +986,60 @@ CREATE TABLE metrics (
         assert_eq!(q.params.len(), 1);
         assert_eq!(q.params[0].name, "slug");
         assert_eq!(q.params[0].sql_type.category, SqlTypeCategory::String);
+    }
+
+    #[test]
+    fn cte_infers_columns_joins_and_scoped_params() {
+        let parser = PostgresParser::new();
+        let (tables, enums) = parser.parse_schema(join_schema()).unwrap();
+        let sql = r#"
+-- name: FindActiveMembers :many
+WITH active_users AS (
+  SELECT id, name, org_id FROM users WHERE name = $1
+)
+SELECT au.id AS user_id, au.name, o.slug
+FROM active_users au
+LEFT JOIN orgs o ON au.org_id = o.id
+WHERE o.slug = $2;
+"#;
+        let queries = parser.parse_queries(sql, &tables, &enums, "q.sql").unwrap();
+        let q = &queries[0];
+        assert_eq!(q.returns.len(), 3);
+        assert_eq!(q.returns[0].name, "id");
+        assert_eq!(q.returns[0].alias.as_deref(), Some("user_id"));
+        assert!(!q.returns[0].nullable);
+        assert_eq!(q.returns[2].name, "slug");
+        assert!(q.returns[2].nullable);
+
+        assert_eq!(q.params.len(), 2);
+        assert_eq!(q.params[0].name, "name");
+        assert_eq!(q.params[0].sql_type.category, SqlTypeCategory::String);
+        assert_eq!(q.params[1].name, "slug");
+        assert_eq!(q.params[1].sql_type.category, SqlTypeCategory::String);
+    }
+
+    #[test]
+    fn cte_with_returning_and_explicit_columns() {
+        let parser = PostgresParser::new();
+        let (tables, enums) = parser.parse_schema(join_schema()).unwrap();
+        let sql = r#"
+-- name: CreateAndFetch :one
+WITH inserted (uid, uname) AS (
+  INSERT INTO users (name, org_id) VALUES ($1, $2) RETURNING id, name
+)
+SELECT uid, uname FROM inserted;
+"#;
+        let queries = parser.parse_queries(sql, &tables, &enums, "q.sql").unwrap();
+        let q = &queries[0];
+        assert_eq!(q.params.len(), 2);
+        assert_eq!(q.params[0].name, "name");
+        assert_eq!(q.params[0].sql_type.category, SqlTypeCategory::String);
+        assert_eq!(q.params[1].name, "org_id");
+        assert_eq!(q.params[1].sql_type.category, SqlTypeCategory::Number);
+        assert_eq!(q.returns.len(), 2);
+        assert_eq!(q.returns[0].name, "uid");
+        assert_eq!(q.returns[0].sql_type.category, SqlTypeCategory::Number);
+        assert_eq!(q.returns[1].name, "uname");
+        assert_eq!(q.returns[1].sql_type.category, SqlTypeCategory::String);
     }
 }

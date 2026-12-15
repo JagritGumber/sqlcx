@@ -72,14 +72,17 @@ fn cmd_up(dir: &Path, mig: &MigrateConfig) -> Result<bool> {
 }
 
 fn resolve_database_url(mig: &MigrateConfig) -> Result<String> {
-    if let Some(url) = &mig.database_url {
-        return Ok(url.clone());
+    if let Some(url) = mig.database_url.as_deref().map(str::trim)
+        && !url.is_empty()
+    {
+        return Ok(url.to_string());
     }
-    std::env::var("SQLCX_DATABASE_URL").map_err(|_| {
-        SqlcxError::Migrate(
+    match std::env::var("SQLCX_DATABASE_URL") {
+        Ok(url) if !url.trim().is_empty() => Ok(url.trim().to_string()),
+        _ => Err(SqlcxError::Migrate(
             "database_url not set in config and SQLCX_DATABASE_URL env var is empty".to_string(),
-        )
-    })
+        )),
+    }
 }
 
 fn resolve_path(base: &Path, s: &str) -> PathBuf {

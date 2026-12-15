@@ -11,6 +11,7 @@ use sqlcx_orm::run_pipeline;
 #[derive(Parser)]
 #[command(
     name = "sqlcx",
+    version,
     about = "SQL-first cross-language type-safe code generator"
 )]
 struct Cli {

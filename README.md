@@ -260,6 +260,7 @@ LIMIT $2;
 | `:many` | Array/list of rows | `SELECT ...` returning multiple rows |
 | `:exec` | Nothing | `INSERT`, `UPDATE`, `DELETE` |
 | `:execresult` | Affected row count | Mutations where row count matters |
+| `:batchexec` | Nothing (takes a batch of typed params) | Bulk `INSERT` / `UPDATE` / `DELETE` loops and `executemany` |
 
 ### Select / Insert type separation
 
@@ -341,6 +342,58 @@ ORDER BY id;
 - **`EXISTS (...)` and `CASE WHEN`**: `EXISTS` / `NOT EXISTS` resolve to non-null `boolean`; `CASE WHEN ... THEN ... [ELSE ...] END` unifies branch types and is nullable if `ELSE` is omitted or any branch is nullable.
 - **Compound queries (`UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`)**: preserves output column names from the first branch, unifies nullability via logical OR across branches (including `NULL` literals and nullable joins), widens compatible numeric types, infers parameters per branch, and rejects arity or type mismatches.
 
+### Window functions and scalar subqueries
+
+sqlcx infers return types, nullability, and subquery-scoped parameters for SQL window functions and scalar `SELECT` subqueries across PostgreSQL, MySQL, and SQLite:
+
+```sql
+-- name: OrgSalesLeaderboard :many
+SELECT
+  s.id,
+  ROW_NUMBER() OVER (PARTITION BY s.org_id ORDER BY s.recorded_at DESC) AS row_num,
+  RANK() OVER (PARTITION BY s.org_id ORDER BY s.amount DESC) AS amount_rank,
+  DENSE_RANK() OVER (ORDER BY s.amount DESC) AS dense_rank_val,
+  LAG(s.amount) OVER (PARTITION BY s.org_id ORDER BY s.recorded_at) AS prev_amount,
+  LEAD(s.amount, 1, 0) OVER (PARTITION BY s.org_id ORDER BY s.recorded_at) AS next_amount,
+  FIRST_VALUE(s.recorded_at) OVER (PARTITION BY s.org_id ORDER BY s.recorded_at) AS first_recorded_at,
+  LAST_VALUE(s.note) OVER (PARTITION BY s.org_id ORDER BY s.recorded_at) AS last_note,
+  (SELECT o.slug FROM orgs o WHERE o.id = s.org_id LIMIT 1) AS org_slug,
+  (SELECT COUNT(*) FROM sales s2 WHERE s2.org_id = s.org_id AND s2.settled = $1) AS settled_count
+FROM sales s
+WHERE s.org_id = $2;
+```
+
+- **Ranking windows**: `ROW_NUMBER()`, `RANK()`, and `DENSE_RANK()` infer non-null `bigint`; `NTILE(n)` infers non-null `integer`; `CUME_DIST()` and `PERCENT_RANK()` infer non-null `double precision`.
+- **Navigation and value windows**: `LAG(expr [, offset [, default]])` and `LEAD(...)` preserve the argument type and are nullable unless both the expression and a third default argument are non-null; `FIRST_VALUE(expr)` and `LAST_VALUE(expr)` preserve inner nullability (and become nullable with `IGNORE NULLS`); windowed aggregates (`COUNT`/`SUM`/`AVG`/`MIN`/`MAX ... OVER (...)`) reuse full aggregate inference.
+- **Scalar subqueries**: `(SELECT ...)` validates that the subquery projects exactly 1 column, infers nullable types when the subquery can match 0 rows (for example `(SELECT o.slug ... LIMIT 1)`), preserves non-nullability for ungrouped scalar aggregates like `(SELECT COUNT(*) FROM ...)`, and resolves parameters scoped inside the subquery.
+
+### Reserved-keyword escaping and batch execution
+
+Tables, columns, aliases, query names, and parameters that collide with host-language reserved keywords are escaped automatically across all targets without changing SQL wire names:
+
+- **Rust**: uses raw identifiers (`r#type`, `r#match`, `r#in`, `r#async`) and appends `_` for non-raw keywords (`self_`, `super_`, `crate_`) with `#[serde(rename = "...")]` and `#[sqlx(rename = "...")]` attributes.
+- **Python**: appends `_` to Python keywords (`from_`, `class_`, `return_`), emits Pydantic `Field(alias="...")` with `populate_by_name=True`, and maps escaped columns safely in `psycopg` and `asyncpg` hydration.
+- **Go**: escapes reserved parameter identifiers (`type_`, `range_`, `select_`, `default_`, `ctx_`) while preserving exact `db:"..."` and `json:"..."` struct tags.
+- **TypeScript**: escapes reserved function names (`delete_`, `import_`) and quotes reserved interface properties and bracket accesses (`params["default"]`).
+- **Batch execution (`:batchexec`)**: generates typed batch helpers across all 12 drivers (native `executemany` in Python, single prepared-statement loops in `better-sqlite3`, and typed `Params` slices/arrays in TypeScript, Go, and Rust) with comment- and quote-aware placeholder rewriting.
+
+### Offline schema diffing and migration planning
+
+Compare any two SQL schema files or directories offline with `sqlcx diff`:
+
+```bash
+# Human-readable schema diff and migration plan
+sqlcx diff sql/v1.sql sql/v2.sql
+
+# Machine-readable JSON report (deterministic camelCase output)
+sqlcx diff sql/v1 sql/v2 --parser postgres --json
+
+# Standalone SQL migration plan (for piping into a migration file)
+sqlcx diff sql/v1.sql sql/v2.sql --sql
+```
+
+`sqlcx diff` detects added/dropped/altered tables, added/dropped/altered columns (type, nullability, and default changes), primary key and unique constraint diffs, and enum diffs (added, removed, and reordered values). It generates a deterministic, dialect-aware migration plan (`postgres`, `mysql`, `sqlite`) with destructive-change flags and safety warnings (such as dropping columns/tables, removing PostgreSQL enum values, tightening `NOT NULL`, or SQLite column-alter table rebuild notes).
+
 ### Deterministic SQL query diagnostics
 
 During parsing (`sqlcx generate`, `sqlcx check`, and `sqlcx inspect`), sqlcx runs deterministic offline diagnostics and fails fast with structured error codes before emitting broken code:
@@ -356,7 +409,10 @@ sqlcx supports:
 
 - Single-table queries: `SELECT *`, `SELECT u.*`, partial `SELECT col1, col2 [AS alias]`, single-table qualified selects (`u.id, u.email AS user_email`), `INSERT ... VALUES (...)` (including mixed literals and functions), `UPDATE`, `DELETE`, and `RETURNING ... [AS alias]`
 - Expressions and aggregates: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `COALESCE`, `IFNULL`, `NULLIF`, `CAST(... AS ...)`, Postgres `::` casts, `EXISTS` / `NOT EXISTS`, and `CASE WHEN ... THEN ... [ELSE ...] END`
+- Window functions and scalar subqueries: `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, `CUME_DIST`, `PERCENT_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, windowed aggregates, and scalar `(SELECT ...)` subqueries
 - Compound queries: `UNION`, `UNION ALL`, `INTERSECT`, and `EXCEPT` with branch arity checking, type/nullability unification, and per-branch parameter inference
+- Batch mutations and reserved keywords: `:batchexec` batch helpers across all 12 drivers, comment/quote-aware placeholder rewriting, and automatic reserved-keyword identifier escaping across TypeScript, Python, Go, and Rust
+- Schema diffing: deterministic offline comparison of tables, columns, nullability, constraints, and enums with dialect-aware SQL migration plans (`sqlcx diff`)
 - Multi-table `INNER JOIN`, `LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN`, and `FULL [OUTER] JOIN` with qualified columns, left-to-right nullability propagation, and qualified `WHERE` parameter type inference across joined tables
 - CTEs (`WITH` and `WITH RECURSIVE`, chained CTEs, compound CTEs, explicit CTE column lists, and `RETURNING` data-modifying CTEs) with scoped parameter inference across CTE bodies and outer queries
 - Complex DDL across Postgres, MySQL, and SQLite: composite `PRIMARY KEY`s, inline and table-level `UNIQUE` constraints, `CHECK` constraints, quoted identifiers (`"..."`, `` `...` ``, `[...]`), and complex `DEFAULT` / `GENERATED` expressions
@@ -409,9 +465,9 @@ sqlcx hashes your SQL files together with the active parser into `.sqlcx/ir.json
 
 | Parser | Features |
 |--------|----------|
-| `postgres` | `CREATE TYPE ... AS ENUM`, arrays (`TEXT[]`, `VARCHAR(255)[]`), `JSONB`, `UUID`, `SMALLSERIAL`/`SERIAL`/`BIGSERIAL`, `GENERATED` columns, composite PKs, `CHECK`/`UNIQUE`, quoted identifiers, `$1` params, `RETURNING`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`::`, `UNION`/`INTERSECT`/`EXCEPT`, query diagnostics |
-| `mysql` | Inline `ENUM(...)`, `TINYINT(1)` booleans, `DATETIME`, `AUTO_INCREMENT`, `GENERATED ALWAYS AS`, table options (`ENGINE`/`CHARSET`), composite PKs, `UNIQUE KEY`/`CHECK`, backtick identifiers, `?` params, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`CAST`, `UNION`/`INTERSECT`/`EXCEPT`, query diagnostics |
-| `sqlite` | Type affinity mapping, `DATETIME`, `AUTOINCREMENT`, `STRICT`/`WITHOUT ROWID`, composite PKs, `CHECK`/`UNIQUE`, `"..."`/`[...]` identifiers, `?` params, `RETURNING`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`CAST`, `UNION`/`INTERSECT`/`EXCEPT`, query diagnostics |
+| `postgres` | `CREATE TYPE ... AS ENUM`, arrays (`TEXT[]`, `VARCHAR(255)[]`), `JSONB`, `UUID`, `SMALLSERIAL`/`SERIAL`/`BIGSERIAL`, `GENERATED` columns, composite PKs, `CHECK`/`UNIQUE`, quoted identifiers, `$1` params, `RETURNING`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`::`, window functions, scalar subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `:batchexec`, query diagnostics, schema diff |
+| `mysql` | Inline `ENUM(...)`, `TINYINT(1)` booleans, `DATETIME`, `AUTO_INCREMENT`, `GENERATED ALWAYS AS`, table options (`ENGINE`/`CHARSET`), composite PKs, `UNIQUE KEY`/`CHECK`, backtick identifiers, `?` params, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`CAST`, window functions, scalar subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `:batchexec`, query diagnostics, schema diff |
+| `sqlite` | Type affinity mapping, `DATETIME`, `AUTOINCREMENT`, `STRICT`/`WITHOUT ROWID`, composite PKs, `CHECK`/`UNIQUE`, `"..."`/`[...]` identifiers, `?` params, `RETURNING`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`CAST`, window functions, scalar subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `:batchexec`, query diagnostics, schema diff |
 
 ---
 
@@ -423,6 +479,9 @@ sqlcx generate --dry-run    # Validate config, SQL, and planned outputs without 
 sqlcx check                 # Offline validation of config, SQL, duplicate names, and target conflicts (zero disk writes)
 sqlcx inspect               # Offline summary of tables, enums, inferred query signatures, and targets
 sqlcx inspect --json        # Offline machine-readable JSON inspection report on stdout (zero disk writes)
+sqlcx diff <from> <to>      # Offline schema diff and dialect-aware migration plan (files or directories)
+sqlcx diff <from> <to> --json # Offline machine-readable JSON schema diff report on stdout
+sqlcx diff <from> <to> --sql  # Emit standalone migration plan SQL on stdout
 sqlcx init                  # Scaffold sql/ directory, migrations/, and sqlcx.toml
 sqlcx schema                # Emit JSON Schema for sqlcx.toml / sqlcx.json validation
 sqlcx migrate new <name>    # Create a new timestamped migration file
@@ -540,8 +599,9 @@ sqlcx/
 │   ├── sqlcx-core/          # Core library (parser, IR, codegen, optional migrate)
 │   │   └── src/
 │   │       ├── parser/      # SQL parsers (postgres, mysql, sqlite, ddl, joins, cte, expr, compound, diagnostics)
-│   │       ├── generator/   # Language plugins (typescript, python, go, rust_lang)
+│   │       ├── generator/   # Language plugins (typescript, python, go, rust_lang, keywords, placeholders)
 │   │       ├── migrate/     # Optional PostgreSQL migration runner
+│   │       ├── schema_diff.rs # Deterministic offline schema diff and migration-plan generator
 │   │       ├── annotations.rs
 │   │       ├── cache.rs
 │   │       ├── config.rs

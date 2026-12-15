@@ -281,30 +281,43 @@ class InsertUsers(BaseModel):      # Defaults and nullable fields are optional
     created_at: datetime | None = None
 ```
 
-### Partial column selection and INNER JOINs
+### Partial column selection, OUTER JOINs, and CTEs
 
-Only select the columns you need, and the generated row type matches exactly:
+Only select the columns you need, use qualified aliases on single-table or multi-table queries, propagate `LEFT`/`RIGHT`/`FULL OUTER JOIN` nullability automatically, and compose `WITH` CTEs:
 
 ```sql
 -- name: ListUserEmails :many
-SELECT id, email FROM users;
+SELECT u.id, u.email FROM users u;
 
--- name: FindMembersByOrgSlug :many
+-- name: FindMembersWithOptionalOrg :many
 SELECT u.id AS user_id, u.name, o.slug AS org_slug
 FROM users u
-INNER JOIN orgs o ON u.org_id = o.id
-WHERE o.slug = $1;
+LEFT JOIN orgs o ON u.org_id = o.id
+WHERE u.id = $1;
+
+-- name: FindNamedMembersWithOrg :many
+WITH matching_users AS (
+  SELECT id, name, org_id FROM users WHERE name = $1
+)
+SELECT mu.id AS user_id, mu.name, o.slug
+FROM matching_users mu
+LEFT JOIN orgs o ON mu.org_id = o.id
+WHERE o.slug = $2;
 ```
 
-### Current query boundary
+Outer join nullability propagates to every target automatically (`string | null` in TypeScript, `str | None` in Python, `*string` in Go, and `Option<String>` in Rust).
+
+### Current SQL and DDL support
 
 sqlcx supports:
 
-- Single-table queries: `SELECT *`, partial `SELECT col1, col2 [AS alias]`, `INSERT ... VALUES (...)` (including mixed literals and functions), `UPDATE`, `DELETE`, and `RETURNING ... [AS alias]`
-- Multi-table `INNER JOIN` (or `JOIN`) queries with explicit qualified columns (`u.id AS user_id, o.slug`) and qualified `WHERE` parameter type inference across joined tables
+- Single-table queries: `SELECT *`, `SELECT u.*`, partial `SELECT col1, col2 [AS alias]`, single-table qualified selects (`u.id, u.email AS user_email`), `INSERT ... VALUES (...)` (including mixed literals and functions), `UPDATE`, `DELETE`, and `RETURNING ... [AS alias]`
+- Multi-table `INNER JOIN`, `LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN`, and `FULL [OUTER] JOIN` with explicit qualified columns, left-to-right nullability propagation, and qualified `WHERE` parameter type inference across joined tables
+- CTEs (`WITH` and `WITH RECURSIVE`, chained CTEs, explicit CTE column lists, and `RETURNING` data-modifying CTEs) with scoped parameter inference across CTE bodies and outer queries
+- Complex DDL across Postgres, MySQL, and SQLite: composite `PRIMARY KEY`s, inline and table-level `UNIQUE` constraints, `CHECK` constraints, quoted identifiers (`"..."`, `` `...` ``, `[...]`), and complex `DEFAULT` / `GENERATED` expressions
 - Multi-file schemas (for example, `01_enums.sql` + `02_tables.sql`)
 
-`OUTER JOIN`, `CROSS JOIN`, `NATURAL JOIN`, `USING (...)`, `SELECT *` across multi-table joins, unaliased joined column collisions, and single-table qualified selects are rejected with clear diagnostics rather than emitting invalid types.
+`CROSS JOIN`, `NATURAL JOIN`, `USING (...)`, bare `OUTER JOIN`, `SELECT *` across multi-table joins, and unaliased joined column collisions are rejected with clear diagnostics rather than emitting invalid types.
 
 ### Caching
 
@@ -351,9 +364,9 @@ sqlcx hashes your SQL files together with the active parser into `.sqlcx/ir.json
 
 | Parser | Features |
 |--------|----------|
-| `postgres` | `CREATE TYPE ... AS ENUM`, arrays (`TEXT[]`, `VARCHAR(255)[]`), `JSONB`, `UUID`, `SMALLSERIAL`/`SERIAL`/`BIGSERIAL`, `$1` params, `RETURNING`, `INNER JOIN` |
-| `mysql` | Inline `ENUM(...)`, `TINYINT(1)` booleans, `DATETIME`, `AUTO_INCREMENT`, `GENERATED ALWAYS AS`, `?` params, `INNER JOIN` |
-| `sqlite` | Type affinity mapping, `DATETIME`, `AUTOINCREMENT`, `?` params, `INNER JOIN` |
+| `postgres` | `CREATE TYPE ... AS ENUM`, arrays (`TEXT[]`, `VARCHAR(255)[]`), `JSONB`, `UUID`, `SMALLSERIAL`/`SERIAL`/`BIGSERIAL`, `GENERATED` columns, composite PKs, `CHECK`/`UNIQUE`, quoted identifiers, `$1` params, `RETURNING`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs |
+| `mysql` | Inline `ENUM(...)`, `TINYINT(1)` booleans, `DATETIME`, `AUTO_INCREMENT`, `GENERATED ALWAYS AS`, table options (`ENGINE`/`CHARSET`), composite PKs, `UNIQUE KEY`/`CHECK`, backtick identifiers, `?` params, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs |
+| `sqlite` | Type affinity mapping, `DATETIME`, `AUTOINCREMENT`, `STRICT`/`WITHOUT ROWID`, composite PKs, `CHECK`/`UNIQUE`, `"..."`/`[...]` identifiers, `?` params, `RETURNING`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs |
 
 ---
 
@@ -361,7 +374,8 @@ sqlcx hashes your SQL files together with the active parser into `.sqlcx/ir.json
 
 ```bash
 sqlcx generate              # Parse SQL and generate typed code for all targets
-sqlcx check                 # Validate SQL and config without writing files (CI-friendly)
+sqlcx generate --dry-run    # Validate config, SQL, and planned outputs without writing files or cache
+sqlcx check                 # Offline validation of config, SQL, duplicate names, and target conflicts (zero disk writes)
 sqlcx init                  # Scaffold sql/ directory, migrations/, and sqlcx.toml
 sqlcx schema                # Emit JSON Schema for sqlcx.toml / sqlcx.json validation
 sqlcx migrate new <name>    # Create a new timestamped migration file
@@ -369,6 +383,8 @@ sqlcx migrate up            # Apply pending Postgres migrations (and optionally 
 sqlcx migrate status        # Show pending, applied, and drifted migrations
 sqlcx --version             # Print CLI version
 ```
+
+Both `sqlcx check` and `sqlcx generate --dry-run` run completely offline with zero disk writes (neither generated files nor `.sqlcx/ir.json` are created or modified). They validate `sqlcx.toml`/`sqlcx.json`, schema and query files, missing `-- name:` annotations, duplicate table/enum/query names (including casing collisions), and overlapping output file paths across targets.
 
 ---
 
@@ -418,12 +434,35 @@ schema   = "serde"
 driver   = "sqlx"
 ```
 
-**Type overrides:**
+**Type overrides (global and per-target):**
 
 ```toml
+# Global portable overrides apply to all targets unless overridden per target
 [overrides]
-uuid = "string"    # Map UUID to string across targets
+uuid = "string"
+
+[[targets]]
+language = "go"
+out      = "internal/db"
+schema   = "structs"
+driver   = "database-sql"
+[targets.overrides]
+uuid    = "uuid.UUID"
+numeric = "decimal.Decimal"
+jsonb   = "string"
+
+[[targets]]
+language = "rust"
+out      = "src/db"
+schema   = "serde"
+driver   = "sqlx"
+[targets.overrides]
+uuid    = "uuid::Uuid"
+numeric = "rust_decimal::Decimal"
+jsonb   = "String"
 ```
+
+Custom type overrides apply consistently across TypeScript (`typebox`, `zod`, `zod/v3`), Python (`pydantic`), Go (`models.go` and `*.queries.go`), and Rust (`models.rs` and `*_queries.rs`). Unused standard imports (such as Go `"time"`/`"encoding/json"`, Rust `chrono`/`serde_json`, and Python `datetime`/`Any`) are pruned automatically when overridden.
 
 ---
 
@@ -451,7 +490,7 @@ sqlcx/
 ├── crates/
 │   ├── sqlcx-core/          # Core library (parser, IR, codegen, optional migrate)
 │   │   └── src/
-│   │       ├── parser/      # SQL parsers (postgres, mysql, sqlite, joins)
+│   │       ├── parser/      # SQL parsers (postgres, mysql, sqlite, ddl, joins, cte)
 │   │       ├── generator/   # Language plugins (typescript, python, go, rust_lang)
 │   │       ├── migrate/     # Optional PostgreSQL migration runner
 │   │       ├── annotations.rs

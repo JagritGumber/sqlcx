@@ -16,9 +16,9 @@ use crate::parser::expr::SqlDialect;
 use crate::parser::joins::parse_join_clauses;
 use crate::parser::{
     DatabaseParser, InferredParamCol, apply_column_annotations, build_params,
-    extract_insert_cols_and_values, find_from_table_in_sql, mask_sql_string_literals,
-    merge_inferred_params, resolve_inferred_param_types, resolve_returning_columns_in_sql,
-    split_query_blocks,
+    extract_insert_cols_and_values, extract_subquery_spans, find_from_table_in_sql,
+    mask_sql_string_literals, merge_inferred_params, resolve_inferred_param_types,
+    resolve_returning_columns_in_sql, split_query_blocks,
 };
 
 // ── Static regex patterns ────────────────────────────────────────────────────
@@ -503,6 +503,21 @@ impl DatabaseParser for PostgresParser {
                 let mut main_inferred = infer_param_columns(main_sql);
                 resolve_inferred_param_types(&mut main_inferred, table, alias_map.as_ref());
                 merge_inferred_params(&mut inferred_cols, main_inferred);
+
+                let masked_main = mask_sql_string_literals(main_sql);
+                for (sub_start, sub_end) in extract_subquery_spans(&masked_main) {
+                    let sub_sql = &main_sql[sub_start..sub_end];
+                    let sub_table = find_from_table_in_sql(sub_sql, effective_tables);
+                    let sub_alias_map =
+                        parse_join_clauses(sub_sql, effective_tables, source_file).ok();
+                    let mut sub_inferred = infer_param_columns(sub_sql);
+                    resolve_inferred_param_types(
+                        &mut sub_inferred,
+                        sub_table,
+                        sub_alias_map.as_ref(),
+                    );
+                    merge_inferred_params(&mut inferred_cols, sub_inferred);
+                }
             }
 
             let params = build_params(
@@ -1316,5 +1331,89 @@ SELECT slug FROM orgs;
             .to_string();
         assert!(err.contains("[parameter_gap]"), "{err}");
         assert!(err.contains("missing $2"), "{err}");
+    }
+
+    #[test]
+    fn infers_window_functions_and_scalar_subqueries() {
+        let parser = PostgresParser::new();
+        let schema = r#"
+CREATE TABLE orgs (
+  id SERIAL PRIMARY KEY,
+  slug TEXT NOT NULL
+);
+
+CREATE TABLE events (
+  id BIGSERIAL PRIMARY KEY,
+  org_id INTEGER NOT NULL,
+  amount NUMERIC(10, 2) NOT NULL,
+  note TEXT,
+  published BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+"#;
+        let (tables, enums) = parser.parse_schema(schema).unwrap();
+        let queries_sql = r#"
+-- name: OrgEventLeaderboard :many
+SELECT
+  e.id,
+  ROW_NUMBER() OVER (PARTITION BY e.org_id ORDER BY e.created_at DESC) AS row_num,
+  RANK() OVER (PARTITION BY e.org_id ORDER BY e.amount DESC) AS amount_rank,
+  DENSE_RANK() OVER (ORDER BY e.amount DESC) AS dense_amount_rank,
+  LAG(e.amount) OVER (PARTITION BY e.org_id ORDER BY e.created_at) AS prev_amount,
+  LEAD(e.amount, 1, 0) OVER (PARTITION BY e.org_id ORDER BY e.created_at) AS next_amount,
+  FIRST_VALUE(e.created_at) OVER (PARTITION BY e.org_id ORDER BY e.created_at) AS first_at,
+  LAST_VALUE(e.note) OVER (PARTITION BY e.org_id ORDER BY e.created_at) AS last_note,
+  (SELECT o.slug FROM orgs o WHERE o.id = e.org_id LIMIT 1) AS org_slug,
+  (SELECT COUNT(*) FROM events e2 WHERE e2.org_id = e.org_id AND e2.published = $1) AS published_count
+FROM events e
+WHERE e.org_id = $2;
+"#;
+        let queries = parser
+            .parse_queries(queries_sql, &tables, &enums, "queries/events.sql")
+            .unwrap();
+        let q = &queries[0];
+        assert_eq!(q.returns.len(), 10);
+
+        assert_eq!(q.returns[1].alias.as_deref(), Some("row_num"));
+        assert_eq!(q.returns[1].sql_type.normalized, "bigint");
+        assert!(!q.returns[1].nullable);
+
+        assert_eq!(q.returns[2].alias.as_deref(), Some("amount_rank"));
+        assert_eq!(q.returns[2].sql_type.normalized, "bigint");
+        assert!(!q.returns[2].nullable);
+
+        assert_eq!(q.returns[3].alias.as_deref(), Some("dense_amount_rank"));
+        assert_eq!(q.returns[3].sql_type.normalized, "bigint");
+        assert!(!q.returns[3].nullable);
+
+        assert_eq!(q.returns[4].alias.as_deref(), Some("prev_amount"));
+        assert_eq!(q.returns[4].sql_type.category, SqlTypeCategory::Number);
+        assert!(q.returns[4].nullable);
+
+        assert_eq!(q.returns[5].alias.as_deref(), Some("next_amount"));
+        assert_eq!(q.returns[5].sql_type.category, SqlTypeCategory::Number);
+        assert!(!q.returns[5].nullable);
+
+        assert_eq!(q.returns[6].alias.as_deref(), Some("first_at"));
+        assert_eq!(q.returns[6].sql_type.category, SqlTypeCategory::Date);
+        assert!(!q.returns[6].nullable);
+
+        assert_eq!(q.returns[7].alias.as_deref(), Some("last_note"));
+        assert_eq!(q.returns[7].sql_type.category, SqlTypeCategory::String);
+        assert!(q.returns[7].nullable);
+
+        assert_eq!(q.returns[8].alias.as_deref(), Some("org_slug"));
+        assert_eq!(q.returns[8].sql_type.category, SqlTypeCategory::String);
+        assert!(q.returns[8].nullable);
+
+        assert_eq!(q.returns[9].alias.as_deref(), Some("published_count"));
+        assert_eq!(q.returns[9].sql_type.normalized, "bigint");
+        assert!(!q.returns[9].nullable);
+
+        assert_eq!(q.params.len(), 2);
+        assert_eq!(q.params[0].name, "published");
+        assert_eq!(q.params[0].sql_type.category, SqlTypeCategory::Boolean);
+        assert_eq!(q.params[1].name, "org_id");
+        assert_eq!(q.params[1].sql_type.category, SqlTypeCategory::Number);
     }
 }

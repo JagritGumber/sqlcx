@@ -16,9 +16,9 @@ use crate::parser::expr::SqlDialect;
 use crate::parser::joins::parse_join_clauses;
 use crate::parser::{
     DatabaseParser, apply_column_annotations, build_params, extract_qmark_positions,
-    find_from_table_in_sql, infer_qmark_param_columns_in_span, mask_sql_string_literals,
-    merge_inferred_params, resolve_inferred_param_types, resolve_returning_columns_in_sql,
-    split_query_blocks,
+    extract_subquery_spans, find_from_table_in_sql, infer_qmark_param_columns_in_span,
+    mask_sql_string_literals, merge_inferred_params, resolve_inferred_param_types,
+    resolve_returning_columns_in_sql, split_query_blocks,
 };
 
 // ── Static regex patterns ────────────────────────────────────────────────────
@@ -327,6 +327,27 @@ impl DatabaseParser for SqliteParser {
                 );
                 resolve_inferred_param_types(&mut main_inferred, table, alias_map.as_ref());
                 merge_inferred_params(&mut inferred_cols, main_inferred);
+
+                for (sub_start, sub_end) in extract_subquery_spans(&masked_full[main_start..]) {
+                    let abs_start = main_start + sub_start;
+                    let abs_end = main_start + sub_end;
+                    let sub_sql = &block.sql[abs_start..abs_end];
+                    let sub_table = find_from_table_in_sql(sub_sql, effective_tables);
+                    let sub_alias_map =
+                        parse_join_clauses(sub_sql, effective_tables, source_file).ok();
+                    let mut sub_inferred = infer_qmark_param_columns_in_span(
+                        &masked_full,
+                        abs_start,
+                        abs_end,
+                        &question_positions,
+                    );
+                    resolve_inferred_param_types(
+                        &mut sub_inferred,
+                        sub_table,
+                        sub_alias_map.as_ref(),
+                    );
+                    merge_inferred_params(&mut inferred_cols, sub_inferred);
+                }
             }
 
             let params = build_params(
@@ -792,5 +813,41 @@ SELECT slug FROM orgs;
             .unwrap_err()
             .to_string();
         assert!(err.contains("[unknown_column]"), "{err}");
+    }
+
+    #[test]
+    fn infers_sqlite_window_functions_and_scalar_subqueries() {
+        let parser = SqliteParser::new();
+        let (tables, enums) = parser.parse_schema(join_schema()).unwrap();
+        let sql = r#"
+-- name: RankedUsersWithOrg :many
+SELECT
+  u.id,
+  RANK() OVER (PARTITION BY u.org_id ORDER BY u.id) AS rk,
+  LEAD(u.name, 1, 'end') OVER (PARTITION BY u.org_id ORDER BY u.id) AS next_name,
+  LAST_VALUE(u.name) OVER (PARTITION BY u.org_id ORDER BY u.id) AS last_name,
+  (SELECT o.slug FROM orgs o WHERE o.id = u.org_id LIMIT 1) AS org_slug,
+  (SELECT COUNT(*) FROM orgs o WHERE o.slug = ?) AS matching_orgs
+FROM users u
+WHERE u.org_id = ?;
+"#;
+        let queries = parser.parse_queries(sql, &tables, &enums, "q.sql").unwrap();
+        let q = &queries[0];
+        assert_eq!(q.returns.len(), 6);
+        assert_eq!(q.returns[1].sql_type.normalized, "bigint");
+        assert!(!q.returns[1].nullable);
+        assert_eq!(q.returns[2].sql_type.category, SqlTypeCategory::String);
+        assert!(!q.returns[2].nullable);
+        assert_eq!(q.returns[3].sql_type.category, SqlTypeCategory::String);
+        assert!(!q.returns[3].nullable);
+        assert_eq!(q.returns[4].sql_type.category, SqlTypeCategory::String);
+        assert!(q.returns[4].nullable);
+        assert_eq!(q.returns[5].sql_type.normalized, "bigint");
+        assert!(!q.returns[5].nullable);
+        assert_eq!(q.params.len(), 2);
+        assert_eq!(q.params[0].name, "slug");
+        assert_eq!(q.params[0].sql_type.category, SqlTypeCategory::String);
+        assert_eq!(q.params[1].name, "org_id");
+        assert_eq!(q.params[1].sql_type.category, SqlTypeCategory::Number);
     }
 }

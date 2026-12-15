@@ -1,7 +1,12 @@
-//! SQL expression and aggregate return-type inference with nullability tracking.
+//! SQL expression, aggregate, window-function, and scalar-subquery return-type
+//! inference with nullability tracking.
 //!
 //! Supports:
 //! - Aggregates: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`
+//! - Window functions: `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, `CUME_DIST`,
+//!   `PERCENT_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`,
+//!   plus windowed aggregates (`COUNT/SUM/AVG/MIN/MAX ... OVER (...)`)
+//! - Scalar subqueries: `(SELECT ...)` (including correlated, CTE, and compound)
 //! - Null handling: `COALESCE`, `IFNULL`, `NULLIF`
 //! - Explicit casts: `CAST(expr AS type)` and Postgres `expr::type`
 //! - Predicates: `EXISTS (...)` and `NOT EXISTS (...)`
@@ -17,8 +22,14 @@ use regex::Regex;
 
 use crate::error::{Result, SqlcxError};
 use crate::ir::{ColumnDef, EnumDef, SqlType, SqlTypeCategory, TableDef};
-use crate::parser::joins::{AliasEntry, AliasMap};
-use crate::parser::{mask_sql_string_literals, split_column_defs, strip_ident_quotes};
+use crate::parser::compound::{is_compound_query, resolve_compound_select_columns};
+use crate::parser::cte::resolve_cte_context_for_dialect;
+use crate::parser::joins::{
+    AliasEntry, AliasMap, extract_outer_from_body, extract_select_cols_part, split_as_alias,
+};
+use crate::parser::{
+    find_from_table_in_sql, mask_sql_string_literals, split_column_defs, strip_ident_quotes,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SqlDialect {
@@ -31,6 +42,7 @@ pub struct ExprContext<'a> {
     pub dialect: SqlDialect,
     pub table: Option<&'a TableDef>,
     pub alias_map: Option<&'a AliasMap<'a>>,
+    pub schema_tables: &'a [TableDef],
     pub enums: &'a [EnumDef],
     pub source_file: &'a str,
     pub is_multi_table: bool,
@@ -68,6 +80,12 @@ static FUNC_CALL_HEAD_RE: LazyLock<Regex> =
 
 static DISTINCT_OR_ALL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:DISTINCT|ALL)\s+").unwrap());
+
+static NULLS_TREATMENT_SUFFIX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)\s+(IGNORE|RESPECT)\s+NULLS\s*$").unwrap());
+
+static FILTER_SUFFIX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)\s+FILTER\s*\(").unwrap());
 
 fn make_sql_type(raw: &str, normalized: &str, category: SqlTypeCategory) -> SqlType {
     SqlType {
@@ -830,12 +848,345 @@ fn unify_branch_inferred(branches: &[InferredExpr]) -> SqlType {
     acc.unwrap_or_else(unknown_type)
 }
 
+fn has_top_level_keyword(masked: &str, kw: &[u8]) -> bool {
+    let bytes = masked.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            _ if depth == 0 && keyword_at(bytes, i, kw) => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Parse a window-function call of the form:
+/// `<func>(<args>) [IGNORE|RESPECT NULLS] [FILTER (WHERE ...)] OVER (<spec> | <window_name>)`
+/// Returns `(func_name_lowercase, args_body, ignore_nulls)`.
+fn parse_window_call(expr: &str) -> Option<(String, &str, bool)> {
+    let masked = mask_sql_string_literals(expr);
+    let bytes = masked.as_bytes();
+    let mut depth = 0i32;
+    let mut over_pos = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            _ if depth == 0 && keyword_at(bytes, i, b"OVER") => {
+                over_pos = Some(i);
+                i += 4;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let over_idx = over_pos?;
+    let mut after_over = over_idx + 4;
+    while after_over < bytes.len() && bytes[after_over].is_ascii_whitespace() {
+        after_over += 1;
+    }
+    if after_over >= bytes.len() {
+        return None;
+    }
+
+    // Validate the window specification after OVER: either `(...)` or a window name.
+    if bytes[after_over] == b'(' {
+        if find_matching_paren(&masked, after_over) != Some(bytes.len() - 1) {
+            return None;
+        }
+    } else {
+        let win_name = expr[after_over..].trim();
+        if !is_valid_ident_part(win_name) {
+            return None;
+        }
+    }
+
+    let mut lhs = expr[..over_idx].trim_end();
+
+    // Strip optional `FILTER (WHERE ...)` suffix before OVER.
+    let lhs_masked = mask_sql_string_literals(lhs);
+    if let Some(m) = FILTER_SUFFIX_RE.find(&lhs_masked) {
+        let filter_open = m.end() - 1;
+        if find_matching_paren(&lhs_masked, filter_open) == Some(lhs.len() - 1) {
+            lhs = lhs[..m.start()].trim_end();
+        }
+    }
+
+    // Strip optional trailing `IGNORE NULLS` / `RESPECT NULLS` outside parens.
+    let mut ignore_nulls = false;
+    if let Some(cap) = NULLS_TREATMENT_SUFFIX_RE.captures(lhs) {
+        ignore_nulls = cap[1].eq_ignore_ascii_case("IGNORE");
+        lhs = lhs[..cap.get(0).unwrap().start()].trim_end();
+    }
+
+    // Match `<func_name>(<args>)` covering the entire remaining LHS.
+    let cap = FUNC_CALL_HEAD_RE.captures(lhs)?;
+    let open_pos = cap.get(0).unwrap().end() - 1;
+    let call_masked = mask_sql_string_literals(lhs);
+    if find_matching_paren(&call_masked, open_pos) != Some(lhs.len() - 1) {
+        return None;
+    }
+    let func_name = cap[1].to_lowercase();
+    let args_body = lhs[open_pos + 1..lhs.len() - 1].trim();
+    Some((func_name, args_body, ignore_nulls))
+}
+
+/// Strip optional trailing `IGNORE NULLS` / `RESPECT NULLS` inside a window
+/// function argument (e.g. `FIRST_VALUE(bio IGNORE NULLS)`).
+fn strip_nulls_treatment(arg: &str) -> (&str, bool) {
+    if let Some(cap) = NULLS_TREATMENT_SUFFIX_RE.captures(arg) {
+        let is_ignore = cap[1].eq_ignore_ascii_case("IGNORE");
+        (arg[..cap.get(0).unwrap().start()].trim(), is_ignore)
+    } else {
+        (arg.trim(), false)
+    }
+}
+
+fn infer_window_function(
+    func_name: &str,
+    args_body: &str,
+    outer_ignore_nulls: bool,
+    ctx: &ExprContext<'_>,
+) -> Result<Option<InferredExpr>> {
+    match func_name {
+        "row_number" | "rank" | "dense_rank" => Ok(Some(InferredExpr {
+            name: func_name.to_string(),
+            sql_type: bigint_type(),
+            nullable: false,
+            source_table: None,
+            has_default: false,
+            is_null_literal: false,
+        })),
+        "ntile" => Ok(Some(InferredExpr {
+            name: "ntile".to_string(),
+            sql_type: integer_type(),
+            nullable: false,
+            source_table: None,
+            has_default: false,
+            is_null_literal: false,
+        })),
+        "cume_dist" | "percent_rank" => Ok(Some(InferredExpr {
+            name: func_name.to_string(),
+            sql_type: double_type(),
+            nullable: false,
+            source_table: None,
+            has_default: false,
+            is_null_literal: false,
+        })),
+        "lag" | "lead" => {
+            let args = split_column_defs(args_body);
+            if args.is_empty() || args.len() > 3 {
+                return Ok(None);
+            }
+            let (first_arg, _) = strip_nulls_treatment(&args[0]);
+            let first_inf = infer_expression(first_arg, ctx)?;
+
+            let (sql_type, nullable) = if let Some(default_arg) = args.get(2) {
+                let default_inf = infer_expression(default_arg, ctx)?;
+                let unified_type = match (&first_inf, &default_inf) {
+                    (Some(a), Some(b)) => unify_branch_inferred(&[a.clone(), b.clone()]),
+                    (Some(a), None) => a.sql_type.clone(),
+                    (None, Some(b)) => b.sql_type.clone(),
+                    (None, None) => unknown_type(),
+                };
+                // Even with a non-null default fallback, LAG/LEAD can still return NULL
+                // when the target row's own expression evaluates to NULL.
+                let first_nullable = first_inf.as_ref().is_none_or(|i| i.nullable);
+                let default_nullable = default_inf.as_ref().is_none_or(|i| i.nullable);
+                (unified_type, first_nullable || default_nullable)
+            } else {
+                let ty = first_inf.map(|i| i.sql_type).unwrap_or_else(unknown_type);
+                (ty, true)
+            };
+
+            Ok(Some(InferredExpr {
+                name: func_name.to_string(),
+                sql_type,
+                nullable,
+                source_table: None,
+                has_default: false,
+                is_null_literal: false,
+            }))
+        }
+        "first_value" | "last_value" => {
+            let args = split_column_defs(args_body);
+            if args.len() != 1 {
+                return Ok(None);
+            }
+            let (arg_expr, inner_ignore_nulls) = strip_nulls_treatment(&args[0]);
+            let inner = infer_expression(arg_expr, ctx)?;
+            let ignore_nulls = outer_ignore_nulls || inner_ignore_nulls;
+            let nullable = ignore_nulls || inner.as_ref().is_none_or(|i| i.nullable);
+            let sql_type = inner.map(|i| i.sql_type).unwrap_or_else(unknown_type);
+            Ok(Some(InferredExpr {
+                name: func_name.to_string(),
+                sql_type,
+                nullable,
+                source_table: None,
+                has_default: false,
+                is_null_literal: false,
+            }))
+        }
+        "nth_value" => {
+            let args = split_column_defs(args_body);
+            if args.len() != 2 {
+                return Ok(None);
+            }
+            let (arg_expr, _) = strip_nulls_treatment(&args[0]);
+            let inner = infer_expression(arg_expr, ctx)?;
+            let sql_type = inner.map(|i| i.sql_type).unwrap_or_else(unknown_type);
+            Ok(Some(InferredExpr {
+                name: "nth_value".to_string(),
+                sql_type,
+                nullable: true,
+                source_table: None,
+                has_default: false,
+                is_null_literal: false,
+            }))
+        }
+        // Windowed aggregates (`SUM(x) OVER (...)`, `COUNT(*) OVER (...)`, etc.)
+        "count" | "sum" | "avg" | "min" | "max" => infer_function_call(func_name, args_body, ctx),
+        _ => Ok(None),
+    }
+}
+
+/// Returns true if `raw_expr` contains an ungrouped aggregate (without `OVER`) or `EXISTS`
+/// predicate that guarantees a single-row result when evaluated without `GROUP BY`/`HAVING`/`LIMIT`.
+fn expr_guarantees_single_row(raw_expr: &str) -> bool {
+    let expr = unwrap_outer_parens(raw_expr);
+    if expr.is_empty() || parse_window_call(expr).is_some() {
+        return false;
+    }
+    if EXISTS_PREFIX_RE.is_match(expr) {
+        return true;
+    }
+    if let Some((lhs, _)) = split_pg_cast(expr) {
+        return expr_guarantees_single_row(lhs);
+    }
+    if let Some(m) = CAST_PREFIX_RE.find(expr) {
+        let open_pos = m.end() - 1;
+        let masked = mask_sql_string_literals(expr);
+        if find_matching_paren(&masked, open_pos) == Some(expr.len() - 1) {
+            let inner = &expr[open_pos + 1..expr.len() - 1];
+            if let Some((cast_lhs, _)) = find_outer_cast_as(inner) {
+                return expr_guarantees_single_row(cast_lhs);
+            }
+        }
+    }
+    if let Some((then_exprs, else_expr)) = parse_case_branches(expr) {
+        return then_exprs.iter().any(|e| expr_guarantees_single_row(e))
+            || else_expr.is_some_and(expr_guarantees_single_row);
+    }
+    if let Some(cap) = FUNC_CALL_HEAD_RE.captures(expr) {
+        let open_pos = cap.get(0).unwrap().end() - 1;
+        let masked = mask_sql_string_literals(expr);
+        if find_matching_paren(&masked, open_pos) == Some(expr.len() - 1) {
+            let func = cap[1].to_lowercase();
+            let args_body = expr[open_pos + 1..expr.len() - 1].trim();
+            return match func.as_str() {
+                "count" | "sum" | "avg" | "min" | "max" => true,
+                "coalesce" | "ifnull" | "nullif" => split_column_defs(args_body)
+                    .iter()
+                    .any(|a| expr_guarantees_single_row(a)),
+                _ => false,
+            };
+        }
+    }
+    false
+}
+
+fn infer_scalar_subquery(sub_sql: &str, ctx: &ExprContext<'_>) -> Result<InferredExpr> {
+    let supports_returning = ctx.dialect != SqlDialect::MySql;
+    let cte_res = resolve_cte_context_for_dialect(
+        sub_sql,
+        ctx.schema_tables,
+        ctx.enums,
+        ctx.dialect,
+        ctx.source_file,
+        supports_returning,
+    )?;
+    let (effective_tables, main_sub_sql): (&[TableDef], &str) = match &cte_res {
+        Some(res) => (&res.effective_tables, &sub_sql[res.main_start..]),
+        None => (ctx.schema_tables, sub_sql),
+    };
+
+    let sub_table = find_from_table_in_sql(main_sub_sql, effective_tables);
+    let cols = resolve_compound_select_columns(
+        main_sub_sql,
+        sub_table,
+        effective_tables,
+        ctx.enums,
+        ctx.dialect,
+        ctx.source_file,
+    )?;
+
+    if cols.len() != 1 {
+        return Err(SqlcxError::ParseError {
+            file: ctx.source_file.to_string(),
+            message: format!(
+                "scalar subquery must return exactly 1 column, got {}",
+                cols.len()
+            ),
+        });
+    }
+
+    let col = &cols[0];
+    let masked = mask_sql_string_literals(main_sub_sql);
+    let has_from = extract_outer_from_body(&masked).is_some();
+    let has_group_having_limit = has_top_level_keyword(&masked, b"GROUP")
+        || has_top_level_keyword(&masked, b"HAVING")
+        || has_top_level_keyword(&masked, b"LIMIT");
+    let single_row_agg = !is_compound_query(main_sub_sql)
+        && !has_group_having_limit
+        && extract_select_cols_part(main_sub_sql).is_some_and(|proj| {
+            let (lhs, _) = split_as_alias(proj);
+            expr_guarantees_single_row(lhs)
+        });
+
+    // A scalar subquery returns NULL when 0 rows match, except when there is no FROM
+    // clause (e.g. `(SELECT 1)`) or it is an ungrouped aggregate without GROUP BY/HAVING/LIMIT
+    // (e.g. `(SELECT COUNT(*) FROM posts WHERE user_id = u.id)`).
+    let nullable = col.nullable || (has_from && !single_row_agg);
+
+    let derived_name = col.alias.clone().unwrap_or_else(|| col.name.clone());
+
+    Ok(InferredExpr {
+        name: if derived_name.is_empty() {
+            "subquery".to_string()
+        } else {
+            derived_name
+        },
+        sql_type: col.sql_type.clone(),
+        nullable,
+        source_table: None,
+        has_default: false,
+        is_null_literal: false,
+    })
+}
+
 /// Recursively infer the SQL type and nullability of an arbitrary SELECT expression.
 /// Returns `Ok(None)` when the expression form is unrecognized.
 pub fn infer_expression(raw_expr: &str, ctx: &ExprContext<'_>) -> Result<Option<InferredExpr>> {
-    let expr = unwrap_outer_parens(raw_expr);
+    let raw_trimmed = raw_expr.trim();
+    let had_outer_parens = raw_trimmed.starts_with('(') && raw_trimmed.ends_with(')');
+    let expr = unwrap_outer_parens(raw_trimmed);
     if expr.is_empty() {
         return Ok(None);
+    }
+
+    // 0. Scalar SELECT subquery: `(SELECT ...)` or `(WITH ... SELECT ...)`
+    if had_outer_parens {
+        let masked_expr = mask_sql_string_literals(expr);
+        let bytes = masked_expr.as_bytes();
+        if keyword_at(bytes, 0, b"SELECT") || keyword_at(bytes, 0, b"WITH") {
+            return Ok(Some(infer_scalar_subquery(expr, ctx)?));
+        }
     }
 
     // 1. CASE [expr] WHEN ... THEN ... [ELSE ...] END
@@ -948,6 +1299,13 @@ pub fn infer_expression(raw_expr: &str, ctx: &ExprContext<'_>) -> Result<Option<
                 }));
             }
         }
+    }
+
+    // 4.5. Window functions: `ROW_NUMBER() OVER (...)`, `LAG(...) OVER (...)`, `SUM(...) OVER (...)`, etc.
+    if let Some((func_name, args_body, ignore_nulls)) = parse_window_call(expr)
+        && let Some(inferred) = infer_window_function(&func_name, args_body, ignore_nulls, ctx)?
+    {
+        return Ok(Some(inferred));
     }
 
     // 5. Function calls: COUNT, SUM, AVG, MIN, MAX, COALESCE, IFNULL, NULLIF
@@ -1183,6 +1541,7 @@ mod tests {
             dialect: SqlDialect::Postgres,
             table: Some(&tables[0]),
             alias_map: None,
+            schema_tables: &tables,
             enums: &[],
             source_file: "q.sql",
             is_multi_table: false,
@@ -1240,6 +1599,7 @@ mod tests {
             dialect: SqlDialect::Postgres,
             table: Some(&tables[0]),
             alias_map: None,
+            schema_tables: &tables,
             enums: &[],
             source_file: "q.sql",
             is_multi_table: false,
@@ -1283,6 +1643,7 @@ mod tests {
             dialect: SqlDialect::Postgres,
             table: Some(&tables[0]),
             alias_map: None,
+            schema_tables: &tables,
             enums: &enums,
             source_file: "q.sql",
             is_multi_table: false,
@@ -1336,6 +1697,7 @@ mod tests {
             dialect: SqlDialect::Postgres,
             table: Some(&tables[0]),
             alias_map: None,
+            schema_tables: &tables,
             enums: &[],
             source_file: "q.sql",
             is_multi_table: false,
@@ -1411,6 +1773,7 @@ mod tests {
             dialect: SqlDialect::Postgres,
             table: None,
             alias_map: Some(&alias_map),
+            schema_tables: &tables,
             enums: &[],
             source_file: "q.sql",
             is_multi_table: true,
@@ -1449,5 +1812,183 @@ mod tests {
         let sqlite_real = resolve_cast_sql_type("REAL", SqlDialect::Sqlite, &[]);
         assert_eq!(sqlite_real.category, SqlTypeCategory::Number);
         assert!(is_float_or_decimal_type(&sqlite_real));
+    }
+
+    #[test]
+    fn infers_window_ranking_navigation_and_value_functions() {
+        let tables = sample_tables();
+        let ctx = ExprContext {
+            dialect: SqlDialect::Postgres,
+            table: Some(&tables[0]),
+            alias_map: None,
+            schema_tables: &tables,
+            enums: &[],
+            source_file: "q.sql",
+            is_multi_table: false,
+        };
+
+        for (sql_expr, alias) in [
+            (
+                "ROW_NUMBER() OVER (PARTITION BY org_id ORDER BY created_at DESC)",
+                "rn",
+            ),
+            (
+                "RANK() OVER (PARTITION BY org_id ORDER BY score DESC)",
+                "rk",
+            ),
+            ("DENSE_RANK() OVER (ORDER BY score DESC)", "drk"),
+        ] {
+            let col = infer_select_expression(sql_expr, Some(alias), &ctx)
+                .unwrap()
+                .unwrap();
+            assert_eq!(col.alias.as_deref(), Some(alias));
+            assert_eq!(col.sql_type.normalized, "bigint");
+            assert_eq!(col.sql_type.category, SqlTypeCategory::Number);
+            assert!(!col.nullable, "{sql_expr} should be non-null");
+        }
+
+        // LAG without default -> nullable, preserves type
+        let lag_no_default = infer_select_expression(
+            "LAG(score, 1) OVER (PARTITION BY org_id ORDER BY id)",
+            Some("prev_score"),
+            &ctx,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(lag_no_default.sql_type.normalized, "numeric");
+        assert!(lag_no_default.nullable);
+
+        // LAG with non-null default on NOT NULL column -> non-null
+        let lag_with_default =
+            infer_select_expression("LAG(id, 1, 0) OVER (ORDER BY id)", Some("prev_id"), &ctx)
+                .unwrap()
+                .unwrap();
+        assert_eq!(lag_with_default.sql_type.category, SqlTypeCategory::Number);
+        assert!(!lag_with_default.nullable);
+
+        // LEAD on nullable column with non-null default -> still nullable (target row may be NULL)
+        let lead_nullable_col = infer_select_expression(
+            "LEAD(bio, 1, 'none') OVER (ORDER BY id)",
+            Some("next_bio"),
+            &ctx,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(lead_nullable_col.sql_type.category, SqlTypeCategory::String);
+        assert!(lead_nullable_col.nullable);
+
+        // FIRST_VALUE / LAST_VALUE preserve inner nullability
+        let first_name = infer_select_expression(
+            "FIRST_VALUE(name) OVER (PARTITION BY org_id ORDER BY created_at)",
+            Some("first_name"),
+            &ctx,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(first_name.sql_type.category, SqlTypeCategory::String);
+        assert!(!first_name.nullable);
+
+        let last_bio = infer_select_expression(
+            "LAST_VALUE(bio) OVER (PARTITION BY org_id ORDER BY created_at ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)",
+            Some("last_bio"),
+            &ctx,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(last_bio.sql_type.category, SqlTypeCategory::String);
+        assert!(last_bio.nullable);
+
+        // IGNORE NULLS makes FIRST_VALUE nullable even on a NOT NULL column
+        let first_ignore = infer_select_expression(
+            "FIRST_VALUE(name) IGNORE NULLS OVER w",
+            Some("first_non_null"),
+            &ctx,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(first_ignore.sql_type.category, SqlTypeCategory::String);
+        assert!(first_ignore.nullable);
+
+        // Windowed aggregate + COALESCE composition
+        let running_sum = infer_select_expression(
+            "COALESCE(SUM(score) OVER (PARTITION BY org_id ORDER BY id), 0)",
+            Some("running_score"),
+            &ctx,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(running_sum.sql_type.category, SqlTypeCategory::Number);
+        assert!(!running_sum.nullable);
+    }
+
+    #[test]
+    fn infers_scalar_subqueries_and_rejects_multi_column_subquery() {
+        let tables = sample_tables();
+        let ctx = ExprContext {
+            dialect: SqlDialect::Postgres,
+            table: Some(&tables[0]),
+            alias_map: None,
+            schema_tables: &tables,
+            enums: &[],
+            source_file: "q.sql",
+            is_multi_table: false,
+        };
+
+        // Ungrouped COUNT(*) scalar subquery -> non-null bigint
+        let count_sub = infer_select_expression(
+            "(SELECT COUNT(*) FROM orgs o WHERE o.id = users.org_id)",
+            Some("org_count"),
+            &ctx,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(count_sub.sql_type.normalized, "bigint");
+        assert!(!count_sub.nullable);
+
+        // Non-aggregate scalar subquery -> nullable even when target column is NOT NULL
+        let slug_sub = infer_select_expression(
+            "(SELECT o.slug FROM orgs o WHERE o.id = users.org_id LIMIT 1)",
+            Some("org_slug"),
+            &ctx,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(slug_sub.sql_type.category, SqlTypeCategory::String);
+        assert!(slug_sub.nullable);
+
+        // COALESCE around nullable scalar subquery -> non-null
+        let coalesced_sub = infer_select_expression(
+            "COALESCE((SELECT o.slug FROM orgs o WHERE o.id = users.org_id LIMIT 1), 'default')",
+            Some("org_slug"),
+            &ctx,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(coalesced_sub.sql_type.category, SqlTypeCategory::String);
+        assert!(!coalesced_sub.nullable);
+
+        // Postgres cast on scalar subquery with inner cast in WHERE
+        let cast_sub = infer_select_expression(
+            "(SELECT COUNT(*) FROM orgs o WHERE o.id = users.org_id::integer)::integer",
+            Some("org_count_i32"),
+            &ctx,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cast_sub.sql_type.normalized, "integer");
+        assert!(!cast_sub.nullable);
+
+        // Multi-column scalar subquery returns a clear parse error
+        let err = infer_select_expression(
+            "(SELECT o.id, o.slug FROM orgs o LIMIT 1)",
+            Some("bad"),
+            &ctx,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("scalar subquery must return exactly 1 column, got 2"),
+            "{err}"
+        );
     }
 }

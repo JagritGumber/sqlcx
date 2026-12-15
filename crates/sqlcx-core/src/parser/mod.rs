@@ -69,6 +69,10 @@ static SHARED_FROM_TABLE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)(?:FROM|INTO|UPDATE)\s+(?:[`"\[]?\w+[`"\]]?\.)?[`"\[]?(\w+)[`"\]]?"#).unwrap()
 });
 
+static OUTER_FROM_FIRST_TABLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)^\s*(?:[`"\[]?\w+[`"\]]?\.)?([`"\[]?\w+[`"\]]?)"#).unwrap()
+});
+
 static SHARED_RETURNING_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bRETURNING\s+([\s\S]+?)(?:;?\s*)$").unwrap());
 
@@ -186,9 +190,73 @@ pub(crate) fn find_from_table_in_sql<'a>(
     tables: &'a [TableDef],
 ) -> Option<&'a TableDef> {
     let masked = mask_sql_string_literals(sql);
+    let trimmed_start = masked.trim_start();
+    let starts_with_select = trimmed_start.len() >= 6
+        && trimmed_start[..6].eq_ignore_ascii_case("SELECT")
+        && trimmed_start
+            .as_bytes()
+            .get(6)
+            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+    if starts_with_select
+        && let Some(from_body) = crate::parser::joins::extract_outer_from_body(&masked)
+        && let Some(cap) = OUTER_FROM_FIRST_TABLE_RE.captures(from_body)
+    {
+        let table_name = strip_ident_quotes(&cap[1]).to_lowercase();
+        if let Some(tbl) = tables.iter().rev().find(|t| t.name == table_name) {
+            return Some(tbl);
+        }
+    }
     let cap = SHARED_FROM_TABLE_RE.captures(&masked)?;
     let table_name = cap[1].to_lowercase();
     tables.iter().rev().find(|t| t.name == table_name)
+}
+
+/// Find `(start, end)` byte spans of parenthesized `(SELECT ...)` or `(WITH ...)`
+/// subqueries inside a string-masked SQL slice, so parameter inference can resolve
+/// table-scoped columns inside scalar/EXISTS/IN subqueries.
+pub(crate) fn extract_subquery_spans(masked_sql: &str) -> Vec<(usize, usize)> {
+    let bytes = masked_sql.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let starts_select = j + 6 <= bytes.len()
+                && bytes[j..j + 6].eq_ignore_ascii_case(b"SELECT")
+                && bytes
+                    .get(j + 6)
+                    .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+            let starts_with = j + 4 <= bytes.len()
+                && bytes[j..j + 4].eq_ignore_ascii_case(b"WITH")
+                && bytes
+                    .get(j + 4)
+                    .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+
+            if starts_select || starts_with {
+                let mut depth = 1i32;
+                let mut k = i + 1;
+                while k < bytes.len() && depth > 0 {
+                    match bytes[k] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        spans.push((i + 1, k));
+                        break;
+                    }
+                    k += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    spans
 }
 
 pub(crate) fn resolve_returning_columns_in_sql(

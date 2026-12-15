@@ -13,6 +13,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/sqlcx-orm"><img src="https://img.shields.io/npm/v/sqlcx-orm?style=flat-square&color=c5d96e" alt="npm" /></a>
+  <a href="https://crates.io/crates/sqlcx-orm"><img src="https://img.shields.io/crates/v/sqlcx-orm?style=flat-square" alt="crates.io" /></a>
   <a href="https://github.com/JagritGumber/sqlcx/blob/main/LICENSE"><img src="https://img.shields.io/github/license/JagritGumber/sqlcx?style=flat-square" alt="MIT" /></a>
 </p>
 
@@ -20,16 +21,15 @@
 
 ## What is sqlcx?
 
-sqlcx reads your SQL schema and annotated queries, then generates fully typed client code — with no runtime library shipped to production.
+sqlcx reads your SQL schema and annotated queries, then generates fully typed client code with no runtime library shipped to production.
 
 ```
-sql/schema.sql        ──┐
-sql/queries/users.sql ──┤── sqlcx generate ──┬── schema.ts + users.queries.ts  (TypeScript)
-                        │                    ├── models.py                     (Python)
-                        │                    ├── models.go + users.queries.go  (Go)
-                        │                    └── models.rs + users_queries.rs  (Rust)
-                        └────────────────────────────────────────────────────────────────
-                                              0 KB runtime
+sql/schema.sql        --+
+sql/queries/users.sql --+--> sqlcx generate --+--> schema.ts + users.queries.ts  (TypeScript)
+                                              +--> models.py + users_queries.py  (Python)
+                                              +--> models.go + users.queries.go  (Go)
+                                              +--> models.rs + users_queries.rs  (Rust)
+                                                         0 KB runtime
 ```
 
 ## Why not Prisma / Drizzle / sqlc?
@@ -37,15 +37,15 @@ sql/queries/users.sql ──┤── sqlcx generate ──┬── schema.ts +
 | | sqlcx | Prisma | Drizzle | sqlc |
 |---|---|---|---|---|
 | **Runtime bundle** | **0 KB** | 1.6 MB | 7.4 KB | **0 KB** |
-| **TypeScript** | ✓ | ✓ | ✓ | Community |
-| **Python** | ✓ (Pydantic + psycopg/asyncpg) | ✓ | — | Community |
-| **Go** | ✓ | — | — | ✓ |
-| **Rust** | ✓ | — | — | — |
-| **Drivers** | **10** (4 TS, 2 Py, 2 Go, 2 Rust) | 1 | 1 | 1 |
-| **Validation** | TypeBox, Zod, Pydantic, Serde | Built-in | Built-in | — |
-| **Multi-language** | ✓ (one SQL, all targets) | — | — | Go only |
+| **TypeScript** | Yes | Yes | Yes | Community |
+| **Python** | Yes (Pydantic + psycopg/asyncpg/mysql/sqlite) | Yes | No | Community |
+| **Go** | Yes | No | No | Yes |
+| **Rust** | Yes | No | No | No |
+| **Drivers** | **16** (4 TS, 4 Py, 4 Go, 4 Rust) | 1 | 1 | 1 |
+| **Validation** | TypeBox, Zod, Pydantic, Serde | Built-in | Built-in | None |
+| **Multi-language** | Yes (one SQL, all targets) | No | No | Go only |
 
-**sqlcx** = the sqlc model (SQL-first, zero runtime) but for every language.
+**sqlcx** brings the sqlc model (SQL-first, zero runtime) to every language.
 
 ---
 
@@ -55,8 +55,8 @@ sql/queries/users.sql ──┤── sqlcx generate ──┬── schema.ts +
 
 ```bash
 npm install sqlcx-orm
-# or
-cargo install sqlcx
+# or from crates.io (installs the `sqlcx` binary)
+cargo install sqlcx-orm
 ```
 
 ### 1. Write your schema
@@ -118,6 +118,8 @@ driver   = "psycopg"
 
 ```bash
 npx sqlcx generate
+# or if installed via cargo
+sqlcx generate
 ```
 
 ### 5. Use
@@ -127,17 +129,18 @@ npx sqlcx generate
 import { getUser, listUsers, createUser } from './generated/users.queries';
 
 const user = await getUser(sql, { id: 42 });
-console.log(user.name);    // string
-console.log(user.status);  // "active" | "inactive" | "banned"
+console.log(user?.name);    // string
+console.log(user?.status);  // string
 ```
 
 **Python (psycopg):**
 ```python
-from generated.users_queries import get_user, list_users, create_user
+from generated.users_queries import GetUserParams, get_user
 
 user = get_user(conn, GetUserParams(id=42))
-print(user.name)    # str
-print(user.status)  # str
+if user is not None:
+    print(user.name)    # str
+    print(user.status)  # str
 ```
 
 **Go:**
@@ -149,7 +152,9 @@ fmt.Println(user.Name, user.Email)
 **Rust:**
 ```rust
 let user = get_user(&pool, 42).await?;
-println!("{} <{}>", user.name, user.email);
+if let Some(user) = user {
+    println!("{} <{}>", user.name, user.email);
+}
 ```
 
 Every version is fully typed from your SQL. No hand-written interfaces. No `any`.
@@ -158,7 +163,7 @@ Every version is fully typed from your SQL. No hand-written interfaces. No `any`
 
 ## Migrations
 
-sqlcx ships with an optional built-in migrator for PostgreSQL. Schema changes and typed clients stay in sync automatically: after every `migrate up`, sqlcx re-runs the codegen so your types reflect the new shape of the database.
+sqlcx ships with an optional built-in migrator for PostgreSQL. Schema changes and typed clients stay in sync automatically: after every `migrate up`, sqlcx re-runs the codegen pipeline so your types reflect the new shape of the database. Files inside the configured migrations directory (or `sql/migrations/`) are automatically excluded from schema codegen scans.
 
 ### Configure
 
@@ -186,19 +191,19 @@ sqlcx migrate up
 sqlcx migrate status
 ```
 
-Each `migrate new` creates a file named `{YYYYMMDDHHMMSS}_{name}.sql`. You write plain SQL inside — no annotations, no framework-specific syntax. sqlcx tracks applied state in a `_sqlcx_migrations` table it creates on first run.
+Each `migrate new` creates a file named `{YYYYMMDDHHMMSS}_{name}.sql`. Write plain SQL inside with no framework-specific syntax. sqlcx tracks applied state in a `_sqlcx_migrations` table it creates on first run.
 
 ### Drift detection
 
-sqlcx stores a SHA-256 checksum of every migration when it is applied. If a file is edited after it has been applied to the database, `migrate up` and `migrate status` will report **DRIFTED** on that version and refuse to apply new migrations until it is resolved. This catches the common "someone edited an old migration" footgun before it corrupts your schema history.
+sqlcx stores a SHA-256 checksum of every migration when it is applied. If a file is edited after it has been applied to the database, `migrate up` and `migrate status` report **DRIFTED** on that version and refuse to apply new migrations until it is resolved.
 
 ### Auto-regenerate
 
-When `auto_regenerate = true` (the default), a successful `migrate up` automatically runs the codegen pipeline. Your typed clients stay in lockstep with the database without any manual re-run of `sqlcx generate`.
+When `auto_regenerate = true` (the default), a successful `migrate up` automatically runs the codegen pipeline. Your typed clients stay in lockstep with the database without manually re-running `sqlcx generate`.
 
 ### Cargo feature
 
-The migrator is gated behind the `migrate` Cargo feature (enabled by default for `sqlcx` the CLI binary). Library consumers of `sqlcx-core` who want pure codegen and zero database dependencies can opt out with `default-features = false`.
+The migrator is gated behind the `migrate` Cargo feature (enabled by default for `sqlcx-orm`). Library consumers of `sqlcx-core` who want pure codegen and zero database dependencies can use `default-features = false` (the default for `sqlcx-core`).
 
 ---
 
@@ -206,37 +211,37 @@ The migrator is gated behind the `migrate` Cargo feature (enabled by default for
 
 ### Multi-language from one SQL source
 
-Write SQL once. Generate TypeScript, Python, Go, and Rust from the same schema and queries. Perfect for polyglot backends, microservice architectures, or gradual language migrations.
+Write SQL once. Generate TypeScript, Python, Go, and Rust from the same schema and queries.
 
 ### Zero runtime
 
-sqlcx generates code at build time. The output imports only your database driver. There is nothing between your query and the wire — no engine, no proxy, no runtime library.
+sqlcx generates code at build time. The output imports only your database driver. There is nothing between your query and the wire: no engine, no proxy, no runtime library.
 
 ### Inline `@enum` annotations
 
-No separate enum objects needed. Define values right where the column is:
+Define string enum values directly above a column definition:
 
 ```sql
 -- @enum("draft", "published", "archived")
 status TEXT NOT NULL DEFAULT 'draft'
 ```
 
-Generates a proper union type (TypeScript), `str(Enum)` class (Python), or string constant (Go/Rust) — not a plain `string`.
+Generates a literal union in TypeScript (TypeBox/Zod) or `Literal[...]` in Python Pydantic.
 
 ### Inline `@json` annotations
 
-No more `unknown` / `Any` for JSON columns:
+Give JSON/JSONB columns explicit structure:
 
 ```sql
 -- @json({ theme: string, notifications: boolean, font_size: number })
 preferences JSONB
 ```
 
-Generates a fully typed schema. Supports nested objects, arrays (`string[]`), and nullable (`string?`).
+Generates a typed object schema with deterministic sorted keys. Supports nested objects, arrays (`string[]`), and nullable fields (`string?`).
 
-### `@param` — named parameters
+### `@param` named parameters
 
-Give your query parameters descriptive names:
+Give query parameters descriptive names:
 
 ```sql
 -- name: SearchUsers :many
@@ -251,14 +256,14 @@ LIMIT $2;
 
 | Annotation | Returns | Use for |
 |-----------|---------|---------|
-| `:one` | Single row or null | `SELECT ... WHERE id = $1` |
-| `:many` | Array of rows | `SELECT ...` without unique filter |
+| `:one` | Single row or null/None | `SELECT ... WHERE id = $1` |
+| `:many` | Array/list of rows | `SELECT ...` returning multiple rows |
 | `:exec` | Nothing | `INSERT`, `UPDATE`, `DELETE` |
-| `:execresult` | Affected row count | Mutations where count matters |
+| `:execresult` | Affected row count | Mutations where row count matters |
 
 ### Select / Insert type separation
 
-Every table gets two types — one for reading, one for writing:
+Every table gets two types: one for reading and one for writing:
 
 ```python
 # Python (Pydantic)
@@ -268,7 +273,7 @@ class SelectUsers(BaseModel):      # All columns present
     status: UserStatus
     created_at: datetime
 
-class InsertUsers(BaseModel):      # Defaults are optional
+class InsertUsers(BaseModel):      # Defaults and nullable fields are optional
     name: str
     email: str
     id: int | None = None
@@ -276,39 +281,34 @@ class InsertUsers(BaseModel):      # Defaults are optional
     created_at: datetime | None = None
 ```
 
-### Partial column selection
+### Partial column selection and INNER JOINs
 
-Only select the columns you need — the generated type matches exactly:
+Only select the columns you need, and the generated row type matches exactly:
 
 ```sql
 -- name: ListUserEmails :many
 SELECT id, email FROM users;
-```
 
-Generates `ListUserEmailsRow` with only `{ id, email }` — not the full table type.
+-- name: FindMembersByOrgSlug :many
+SELECT u.id AS user_id, u.name, o.slug AS org_slug
+FROM users u
+INNER JOIN orgs o ON u.org_id = o.id
+WHERE o.slug = $1;
+```
 
 ### Current query boundary
 
-sqlcx currently supports single-table query shape inference for generated row types and parameter typing.
+sqlcx supports:
 
-- `SELECT * FROM users`
-- `SELECT id, email FROM users`
-- `INSERT ... VALUES (...)`
-- `UPDATE ... RETURNING id, name`
+- Single-table queries: `SELECT *`, partial `SELECT col1, col2 [AS alias]`, `INSERT ... VALUES (...)` (including mixed literals and functions), `UPDATE`, `DELETE`, and `RETURNING ... [AS alias]`
+- Multi-table `INNER JOIN` (or `JOIN`) queries with explicit qualified columns (`u.id AS user_id, o.slug`) and qualified `WHERE` parameter type inference across joined tables
+- Multi-file schemas (for example, `01_enums.sql` + `02_tables.sql`)
 
-Qualified select expressions and join-shaped projections such as `SELECT users.id, orgs.slug ...` are rejected for now instead of generating invalid code. That keeps the generated output sound while the multi-table IR is still intentionally narrow.
+`OUTER JOIN`, `CROSS JOIN`, `NATURAL JOIN`, `USING (...)`, `SELECT *` across multi-table joins, unaliased joined column collisions, and single-table qualified selects are rejected with clear diagnostics rather than emitting invalid types.
 
 ### Caching
 
-sqlcx hashes your SQL files together with the active parser. If nothing relevant changed, parsing is skipped entirely. Subsequent runs are near-instant.
-
-```bash
-# First run: parses SQL
-$ npx sqlcx generate    # ~200ms
-
-# Second run: cached
-$ npx sqlcx generate    # ~20ms
-```
+sqlcx hashes your SQL files together with the active parser into `.sqlcx/ir.json`. If nothing relevant changed, parsing is skipped on subsequent runs.
 
 ---
 
@@ -318,52 +318,63 @@ $ npx sqlcx generate    # ~20ms
 
 | Language | Schema | Output |
 |----------|--------|--------|
-| TypeScript | `typebox` | TypeBox validators + static types |
-| TypeScript | `zod` | Zod v4 schemas |
-| TypeScript | `zod/v3` | Zod v3 schemas |
-| Python | `pydantic` | Pydantic v2 BaseModel classes |
-| Go | `structs` | Go structs with `db`/`json` tags |
-| Rust | `serde` | Serde + sqlx::FromRow structs |
+| TypeScript | `typebox` | TypeBox validators + static types (`schema.ts`) |
+| TypeScript | `zod` | Zod v4 schemas (`schema.ts`) |
+| TypeScript | `zod/v3` | Zod v3 schemas (`schema.ts`) |
+| Python | `pydantic` | Pydantic v2 `BaseModel` classes (`models.py`) |
+| Go | `structs` | Go structs with `db`/`json` tags (`models.go`) |
+| Rust | `serde` | Serde + `sqlx::FromRow` structs (`models.rs`) |
 
 ### Database Drivers
 
 | Language | Driver | Description |
 |----------|--------|-------------|
-| TypeScript | `bun-sql` | Typed functions for Bun's built-in SQL |
-| TypeScript | `pg` | Typed functions for node-postgres |
-| TypeScript | `mysql2` | Typed functions for mysql2 (MySQL) |
-| TypeScript | `better-sqlite3` | Typed synchronous functions for better-sqlite3 (SQLite) |
-| Python | `psycopg` | Typed functions for psycopg3 (sync Postgres) |
-| Python | `asyncpg` | Typed async functions for asyncpg (async Postgres) |
-| Go | `database-sql` | Typed functions for `database/sql` |
-| Go | `pgx` | Typed functions for jackc/pgx v5 (modern Postgres) |
-| Rust | `sqlx` | Typed async functions for sqlx |
-| Rust | `tokio-postgres` | Typed async functions for tokio-postgres |
+| TypeScript | `bun-sql` | Typed async functions for Bun's built-in `SQL` |
+| TypeScript | `pg` | Typed async functions for `node-postgres` (`Pool`) |
+| TypeScript | `mysql2` | Typed async functions for `mysql2/promise` (`Pool`) |
+| TypeScript | `better-sqlite3` | Typed synchronous functions for `better-sqlite3` |
+| Python | `psycopg` | Typed sync functions for psycopg3 (`Connection`) |
+| Python | `asyncpg` | Typed async functions for asyncpg (`Connection`) |
+| Python | `mysql-connector` | Typed sync functions for `mysql-connector-python` |
+| Python | `sqlite3` | Typed sync functions for stdlib `sqlite3` |
+| Python | `none` | Emit `models.py` only (no driver query files) |
+| Go | `database-sql` / `database-sql-postgres` | Typed functions for `database/sql` (`$1` placeholders) |
+| Go | `database-sql-mysql` | Typed functions for `database/sql` (`?` placeholders) |
+| Go | `database-sql-sqlite` | Typed functions for `database/sql` (`?` placeholders) |
+| Go | `pgx` | Typed functions for `github.com/jackc/pgx/v5` |
+| Rust | `sqlx` / `sqlx-postgres` | Typed async functions for `sqlx::PgPool` |
+| Rust | `sqlx-mysql` | Typed async functions for `sqlx::MySqlPool` |
+| Rust | `sqlx-sqlite` | Typed async functions for `sqlx::SqlitePool` |
+| Rust | `tokio-postgres` | Typed async functions for `tokio_postgres::Client` |
 
 ### Database Parsers
 
 | Parser | Features |
 |--------|----------|
-| `postgres` | ENUMs, arrays, JSONB, UUID, `$1` params |
-| `mysql` | Inline ENUMs, `TINYINT(1)` booleans, `AUTO_INCREMENT`, `?` params |
-| `sqlite` | Type affinity mapping, `AUTOINCREMENT`, `?` params |
+| `postgres` | `CREATE TYPE ... AS ENUM`, arrays (`TEXT[]`, `VARCHAR(255)[]`), `JSONB`, `UUID`, `SMALLSERIAL`/`SERIAL`/`BIGSERIAL`, `$1` params, `RETURNING`, `INNER JOIN` |
+| `mysql` | Inline `ENUM(...)`, `TINYINT(1)` booleans, `DATETIME`, `AUTO_INCREMENT`, `GENERATED ALWAYS AS`, `?` params, `INNER JOIN` |
+| `sqlite` | Type affinity mapping, `DATETIME`, `AUTOINCREMENT`, `?` params, `INNER JOIN` |
 
 ---
 
 ## CLI
 
 ```bash
-npx sqlcx generate    # Parse SQL → generate typed code
-npx sqlcx check       # Validate SQL without generating (CI-friendly)
-npx sqlcx init        # Scaffold sql/ directory + sqlcx.toml
-npx sqlcx schema      # Emit JSON Schema for config validation
+sqlcx generate              # Parse SQL and generate typed code for all targets
+sqlcx check                 # Validate SQL and config without writing files (CI-friendly)
+sqlcx init                  # Scaffold sql/ directory, migrations/, and sqlcx.toml
+sqlcx schema                # Emit JSON Schema for sqlcx.toml / sqlcx.json validation
+sqlcx migrate new <name>    # Create a new timestamped migration file
+sqlcx migrate up            # Apply pending Postgres migrations (and optionally regenerate)
+sqlcx migrate status        # Show pending, applied, and drifted migrations
+sqlcx --version             # Print CLI version
 ```
 
 ---
 
 ## Configuration
 
-**`sqlcx.toml`** — minimal:
+**Minimal `sqlcx.toml`:**
 
 ```toml
 sql    = "./sql"
@@ -376,7 +387,7 @@ schema   = "typebox"
 driver   = "bun-sql"
 ```
 
-**Multi-target** — generate all languages at once:
+**Multi-target `sqlcx.toml`:**
 
 ```toml
 sql    = "./sql"
@@ -411,7 +422,7 @@ driver   = "sqlx"
 
 ```toml
 [overrides]
-uuid = "string"    # Map UUID to string in all targets
+uuid = "string"    # Map UUID to string across targets
 ```
 
 ---
@@ -419,21 +430,17 @@ uuid = "string"    # Map UUID to string in all targets
 ## Architecture
 
 ```
-SQL files ──▶ Parser (postgres/mysql/sqlite) ──▶ IR (tables, queries, enums)
-                                                    │
-                                                    ├──▶ TypeScript Plugin ──▶ schema.ts + queries.ts
-                                                    │    (bun-sql, pg, mysql2, better-sqlite3)
-                                                    ├──▶ Python Plugin    ──▶ models.py + queries.py
-                                                    │    (psycopg, asyncpg)
-                                                    ├──▶ Go Plugin        ──▶ models.go + queries.go
-                                                    │    (database-sql, pgx)
-                                                    └──▶ Rust Plugin      ──▶ models.rs + queries.rs
-                                                         (sqlx, tokio-postgres)
+SQL files --> Parser (postgres/mysql/sqlite) --> IR (tables, queries, enums)
+                                                   |
+                                                   +--> TypeScript Plugin --> schema.ts + *.queries.ts
+                                                   +--> Python Plugin     --> models.py + *_queries.py
+                                                   +--> Go Plugin         --> models.go + client.go + *.queries.go
+                                                   +--> Rust Plugin       --> models.rs + client.rs + *_queries.rs
 ```
 
 The IR (Intermediate Representation) is language-agnostic and cacheable. Each language plugin consumes the same IR and produces idiomatic output for its ecosystem.
 
-Adding a new language = implementing `SchemaGenerator` + `DriverGenerator` traits against the IR.
+Adding a new language means implementing `SchemaGenerator` and `DriverGenerator` traits against the IR.
 
 ---
 
@@ -442,32 +449,59 @@ Adding a new language = implementing `SchemaGenerator` + `DriverGenerator` trait
 ```
 sqlcx/
 ├── crates/
-│   ├── sqlcx-core/          # Core library
+│   ├── sqlcx-core/          # Core library (parser, IR, codegen, optional migrate)
 │   │   └── src/
-│   │       ├── parser/      # SQL parsers (postgres, mysql, sqlite)
-│   │       ├── generator/   # Language plugins
-│   │       │   ├── typescript/  # TypeBox, Zod, Bun SQL, pg, mysql2, better-sqlite3
-│   │       │   ├── python/      # Pydantic, psycopg, asyncpg
-│   │       │   ├── go/          # Structs, database/sql, pgx
-│   │       │   └── rust_lang/   # Serde, sqlx, tokio-postgres
-│   │       ├── ir.rs        # Intermediate representation
-│   │       └── config.rs    # Config parsing
-│   └── sqlcx/               # CLI binary
+│   │       ├── parser/      # SQL parsers (postgres, mysql, sqlite, joins)
+│   │       ├── generator/   # Language plugins (typescript, python, go, rust_lang)
+│   │       ├── migrate/     # Optional PostgreSQL migration runner
+│   │       ├── annotations.rs
+│   │       ├── cache.rs
+│   │       ├── config.rs
+│   │       └── ir.rs
+│   └── sqlcx/               # CLI binary crate (`sqlcx-orm`, bin `sqlcx`)
 ├── packages/
-│   └── js/                  # npm binary distribution
-├── docs/                    # Documentation site (Astro + Starlight)
-└── tests/                   # Integration tests + fixtures
+│   └── js/                  # npm binary distribution wrapper
+├── examples/                # Example projects
+└── tests/                   # Fixtures and multi-language typecheck scaffolds
+```
+
+---
+
+## Development & Verification
+
+```bash
+# Format check
+cargo fmt --check
+
+# Lint (warnings denied)
+cargo clippy --all-targets -- -D warnings
+
+# Run all unit, snapshot, e2e, and CLI integration tests
+cargo test --all-targets
+
+# Verify sqlcx-core builds without migration/database dependencies
+cargo check -p sqlcx-core --no-default-features
+
+# Check npm wrapper syntax
+node --check packages/js/bin/sqlcx
+```
+
+To enable the TypeScript compiler (`tsc`) checks locally during `cargo test`, install the fixture devDependencies once:
+
+```bash
+npm --prefix tests/typecheck ci
+npm --prefix tests/typecheck-zod3 ci
 ```
 
 ---
 
 ## Contributing
 
-Contributions welcome. The best way to get started:
+Contributions are welcome. To add a new generator or fix a bug:
 
-1. Look at an existing generator (e.g., `generator/typescript/typebox.rs`)
-2. The pattern is the same for every language: implement `SchemaGenerator` and optionally `DriverGenerator`
-3. Run `cargo test` to verify
+1. Inspect an existing generator (for example, `crates/sqlcx-core/src/generator/typescript/typebox.rs`)
+2. Implement `SchemaGenerator` and optionally `DriverGenerator`
+3. Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --all-targets`
 
 ---
 

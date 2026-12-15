@@ -862,3 +862,309 @@ WHERE ta.email = ?;
     assert!(ts_sqlite_q.contains("tenant_id: number;"));
     assert!(ts_sqlite_q.contains("email: string;"));
 }
+
+#[test]
+fn aggregates_expressions_and_nullable_joins_snapshots_all_languages() {
+    let schema = r#"
+CREATE TABLE orgs (
+  id SERIAL PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  org_id INTEGER NOT NULL REFERENCES orgs(id),
+  name TEXT NOT NULL,
+  bio TEXT
+);
+
+CREATE TABLE payments (
+  id SERIAL PRIMARY KEY,
+  org_id INTEGER NOT NULL REFERENCES orgs(id),
+  amount NUMERIC(12, 2) NOT NULL,
+  paid_at TIMESTAMPTZ NOT NULL,
+  memo TEXT
+);
+"#;
+    let queries_sql = r#"
+-- name: OrgBillingSummary :many
+SELECT
+  o.id AS org_id,
+  CAST(o.id AS TEXT) AS org_id_text,
+  COUNT(p.id) AS payment_count,
+  COALESCE(SUM(p.amount), 0) AS total_paid,
+  AVG(p.amount) AS avg_payment,
+  MIN(p.paid_at) AS first_paid_at,
+  MAX(p.memo) AS last_memo,
+  CASE WHEN COUNT(p.id) > 0 THEN 'paying' ELSE 'free' END AS billing_state
+FROM orgs o
+LEFT JOIN payments p ON p.org_id = o.id
+GROUP BY o.id;
+
+-- name: HasOrgPayments :one
+SELECT EXISTS (SELECT 1 FROM payments WHERE org_id = $1) AS has_payments;
+
+-- name: ListUserProfilesWithOptionalOrg :many
+SELECT
+  u.id::bigint AS user_id,
+  COALESCE(u.bio, 'No bio') AS bio_display,
+  o.slug AS org_slug,
+  COALESCE(o.slug, 'unassigned') AS org_label
+FROM users u
+LEFT JOIN orgs o ON u.org_id = o.id
+WHERE u.id = $1;
+"#;
+
+    let parser = resolve_parser("postgres").unwrap();
+    let (tables, enums) = parser.parse_schema(schema).unwrap();
+    let queries = parser
+        .parse_queries(queries_sql, &tables, &enums, "queries/analytics.sql")
+        .unwrap();
+    let ir = SqlcxIR {
+        tables,
+        queries,
+        enums,
+    };
+
+    let targets = [
+        (
+            "typescript",
+            "typebox",
+            "pg",
+            "analytics.queries.ts",
+            "expr_agg_ts_pg",
+        ),
+        (
+            "python",
+            "pydantic",
+            "psycopg",
+            "analytics_queries.py",
+            "expr_agg_py_psycopg",
+        ),
+        (
+            "go",
+            "structs",
+            "database-sql",
+            "analytics.queries.go",
+            "expr_agg_go_database_sql",
+        ),
+        (
+            "rust",
+            "serde",
+            "sqlx",
+            "analytics_queries.rs",
+            "expr_agg_rust_sqlx",
+        ),
+    ];
+
+    for (lang, schema_gen, driver, expected_file, snap_name) in targets {
+        let plugin = resolve_language(lang, schema_gen, driver).unwrap();
+        let files = plugin
+            .generate(
+                &ir,
+                &TargetConfig {
+                    language: lang.to_string(),
+                    out: "./out".to_string(),
+                    schema: schema_gen.to_string(),
+                    driver: driver.to_string(),
+                    overrides: std::collections::HashMap::new(),
+                },
+            )
+            .unwrap();
+        let file = files
+            .iter()
+            .find(|f| f.path == expected_file)
+            .unwrap_or_else(|| panic!("missing {expected_file} for {lang}/{driver}"));
+        insta::assert_snapshot!(snap_name, &file.content);
+    }
+}
+
+#[test]
+fn compound_union_queries_snapshots_all_languages() {
+    let schema = r#"
+CREATE TABLE users (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  bio TEXT
+);
+
+CREATE TABLE orgs (
+  id BIGINT PRIMARY KEY,
+  slug TEXT NOT NULL,
+  description TEXT
+);
+"#;
+    let queries_sql = r#"
+-- name: SearchDirectory :many
+SELECT id, name AS label, bio AS detail FROM users WHERE name = $1
+UNION ALL
+SELECT id, slug, description FROM orgs WHERE slug = $2
+ORDER BY id;
+
+-- name: SharedLabels :many
+SELECT name AS label FROM users
+INTERSECT
+SELECT slug FROM orgs;
+
+-- name: UserOnlyLabels :many
+SELECT name AS label, NULL AS fallback_slug FROM users
+EXCEPT
+SELECT slug, slug FROM orgs;
+"#;
+
+    let parser = resolve_parser("postgres").unwrap();
+    let (tables, enums) = parser.parse_schema(schema).unwrap();
+    let queries = parser
+        .parse_queries(queries_sql, &tables, &enums, "queries/directory.sql")
+        .unwrap();
+    let ir = SqlcxIR {
+        tables,
+        queries,
+        enums,
+    };
+
+    let targets = [
+        (
+            "typescript",
+            "typebox",
+            "pg",
+            "directory.queries.ts",
+            "union_ts_pg",
+        ),
+        (
+            "python",
+            "pydantic",
+            "asyncpg",
+            "directory_queries.py",
+            "union_py_asyncpg",
+        ),
+        (
+            "go",
+            "structs",
+            "pgx",
+            "directory.queries.go",
+            "union_go_pgx",
+        ),
+        (
+            "rust",
+            "serde",
+            "tokio-postgres",
+            "directory_queries.rs",
+            "union_rust_tokio_postgres",
+        ),
+    ];
+
+    for (lang, schema_gen, driver, expected_file, snap_name) in targets {
+        let plugin = resolve_language(lang, schema_gen, driver).unwrap();
+        let files = plugin
+            .generate(
+                &ir,
+                &TargetConfig {
+                    language: lang.to_string(),
+                    out: "./out".to_string(),
+                    schema: schema_gen.to_string(),
+                    driver: driver.to_string(),
+                    overrides: std::collections::HashMap::new(),
+                },
+            )
+            .unwrap();
+        let file = files
+            .iter()
+            .find(|f| f.path == expected_file)
+            .unwrap_or_else(|| panic!("missing {expected_file} for {lang}/{driver}"));
+        insta::assert_snapshot!(snap_name, &file.content);
+    }
+}
+
+#[test]
+fn mysql_and_sqlite_expressions_and_union_codegen_end_to_end() {
+    // MySQL
+    let mysql_schema = r#"
+CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(255) NOT NULL, bio TEXT);
+CREATE TABLE orgs (id BIGINT PRIMARY KEY, slug VARCHAR(255) NOT NULL);
+"#;
+    let mysql_queries = r#"
+-- name: DirectoryFeed :many
+SELECT id, COALESCE(bio, name) AS display_name, CAST(id AS SIGNED) AS wide_id FROM users WHERE name = ?
+UNION ALL
+SELECT id, slug, id FROM orgs WHERE slug = ?;
+"#;
+    let mysql_parser = resolve_parser("mysql").unwrap();
+    let (m_tables, m_enums) = mysql_parser.parse_schema(mysql_schema).unwrap();
+    let m_queries = mysql_parser
+        .parse_queries(mysql_queries, &m_tables, &m_enums, "queries/feed.sql")
+        .unwrap();
+    let m_ir = SqlcxIR {
+        tables: m_tables,
+        queries: m_queries,
+        enums: m_enums,
+    };
+    let rust_mysql = resolve_language("rust", "serde", "sqlx-mysql")
+        .unwrap()
+        .generate(
+            &m_ir,
+            &TargetConfig {
+                language: "rust".to_string(),
+                out: "./out".to_string(),
+                schema: "serde".to_string(),
+                driver: "sqlx-mysql".to_string(),
+                overrides: std::collections::HashMap::new(),
+            },
+        )
+        .unwrap();
+    let rust_q = &rust_mysql
+        .iter()
+        .find(|f| f.path == "feed_queries.rs")
+        .unwrap()
+        .content;
+    assert!(rust_q.contains("pub id: i64,"));
+    assert!(rust_q.contains("pub display_name: String,"));
+    assert!(rust_q.contains("pub wide_id: i64,"));
+    assert!(rust_q.contains("name: &str, slug: &str"));
+
+    // SQLite
+    let sqlite_schema = r#"
+CREATE TABLE items (id INTEGER PRIMARY KEY, price REAL NOT NULL, note TEXT);
+"#;
+    let sqlite_queries = r#"
+-- name: ItemStats :one
+SELECT
+  COUNT(*) AS item_count,
+  COALESCE(SUM(price), 0.0) AS total_price,
+  AVG(price) AS avg_price,
+  EXISTS (SELECT 1 FROM items WHERE id = ?) AS item_exists
+FROM items;
+"#;
+    let sqlite_parser = resolve_parser("sqlite").unwrap();
+    let (s_tables, s_enums) = sqlite_parser.parse_schema(sqlite_schema).unwrap();
+    let s_queries = sqlite_parser
+        .parse_queries(sqlite_queries, &s_tables, &s_enums, "queries/items.sql")
+        .unwrap();
+    let s_ir = SqlcxIR {
+        tables: s_tables,
+        queries: s_queries,
+        enums: s_enums,
+    };
+    let go_sqlite = resolve_language("go", "structs", "database-sql-sqlite")
+        .unwrap()
+        .generate(
+            &s_ir,
+            &TargetConfig {
+                language: "go".to_string(),
+                out: "./out".to_string(),
+                schema: "structs".to_string(),
+                driver: "database-sql-sqlite".to_string(),
+                overrides: std::collections::HashMap::new(),
+            },
+        )
+        .unwrap();
+    let go_q = &go_sqlite
+        .iter()
+        .find(|f| f.path == "items.queries.go")
+        .unwrap()
+        .content;
+    assert!(go_q.contains("ItemCount int64"));
+    assert!(go_q.contains("TotalPrice float64"));
+    assert!(go_q.contains("AvgPrice *float64"));
+    assert!(go_q.contains("ItemExists bool"));
+}

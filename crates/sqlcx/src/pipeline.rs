@@ -8,6 +8,7 @@ use sqlcx_core::{
     generator::{GeneratedFile, resolve_language},
     ir::{ColumnDef, EnumDef, ParamDef, QueryCommand, SqlcxIR, TableDef},
     parser::resolve_parser,
+    schema_diff::{SchemaDiff, diff_schema_sql},
     utils::pascal_case,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -348,6 +349,79 @@ pub fn inspect_project(cwd: &Path) -> sqlcx_core::error::Result<InspectReport> {
         queries,
         targets: loaded.target_summaries,
     })
+}
+
+fn load_schema_sql_from_path(path: &Path) -> sqlcx_core::error::Result<String> {
+    if !path.exists() {
+        return Err(SqlcxError::ConfigInvalid(format!(
+            "schema path does not exist: {}",
+            path.display()
+        )));
+    }
+    if path.is_file() {
+        return Ok(std::fs::read_to_string(path)?);
+    }
+    if !path.is_dir() {
+        return Err(SqlcxError::ConfigInvalid(format!(
+            "schema path is neither a file nor a directory: {}",
+            path.display()
+        )));
+    }
+
+    let dir_canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut excluded = Vec::new();
+    for subdir in ["migrations", "queries"] {
+        let candidate = dir_canon.join(subdir);
+        if candidate.exists() {
+            excluded.push(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+        }
+    }
+
+    let sql_paths = collect_sql_files(&dir_canon, &excluded)?;
+    let mut combined = String::new();
+    for p in sql_paths {
+        let content = std::fs::read_to_string(&p)?;
+        if content.contains("-- name:") {
+            continue;
+        }
+        if !combined.is_empty() {
+            combined.push_str("\n\n");
+        }
+        combined.push_str(&content);
+    }
+    Ok(combined)
+}
+
+/// Compare two SQL schema paths (files or directories) completely offline and
+/// produce a deterministic [`SchemaDiff`] and migration plan.
+pub fn diff_schema_paths(
+    from: &Path,
+    to: &Path,
+    parser_override: Option<&str>,
+    cwd: &Path,
+) -> sqlcx_core::error::Result<SchemaDiff> {
+    let parser_name = match parser_override {
+        Some(p) => p.to_string(),
+        None => load_config(cwd)
+            .ok()
+            .map(|c| c.parser)
+            .unwrap_or_else(|| "postgres".to_string()),
+    };
+
+    let from_path = if from.is_absolute() {
+        from.to_path_buf()
+    } else {
+        cwd.join(from)
+    };
+    let to_path = if to.is_absolute() {
+        to.to_path_buf()
+    } else {
+        cwd.join(to)
+    };
+
+    let from_sql = load_schema_sql_from_path(&from_path)?;
+    let to_sql = load_schema_sql_from_path(&to_path)?;
+    diff_schema_sql(&parser_name, &from_sql, &to_sql)
 }
 
 pub fn run_pipeline_with_mode(mode: PipelineMode) -> sqlcx_core::error::Result<()> {

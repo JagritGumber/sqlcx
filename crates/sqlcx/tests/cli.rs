@@ -12,6 +12,7 @@ fn cli_help() {
     assert!(stdout.contains("generate"));
     assert!(stdout.contains("check"));
     assert!(stdout.contains("inspect"));
+    assert!(stdout.contains("diff"));
     assert!(stdout.contains("init"));
     assert!(stdout.contains("schema"));
 }
@@ -1208,4 +1209,227 @@ fn cli_inspect_json_fails_cleanly_on_query_diagnostics() {
     assert!(stderr.contains("missing $2"), "stderr: {stderr}");
     assert!(!dir.path().join(".sqlcx").exists());
     assert!(!dir.path().join("src/db").exists());
+}
+
+#[test]
+fn cli_diff_human_and_json_report_schema_changes_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let old_path = dir.path().join("v1.sql");
+    let new_path = dir.path().join("v2.sql");
+
+    std::fs::write(
+        &old_path,
+        r#"
+CREATE TYPE user_status AS ENUM ('active', 'inactive');
+
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  email TEXT NOT NULL,
+  bio TEXT,
+  legacy_flag BOOLEAN
+);
+
+CREATE TABLE old_audit (
+  id SERIAL PRIMARY KEY,
+  detail TEXT NOT NULL
+);
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &new_path,
+        r#"
+CREATE TYPE user_status AS ENUM ('active', 'inactive', 'suspended');
+CREATE TYPE plan_tier AS ENUM ('free', 'pro');
+
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  email TEXT,
+  bio TEXT NOT NULL,
+  tier plan_tier NOT NULL DEFAULT 'free'
+);
+
+CREATE TABLE orgs (
+  id SERIAL PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE
+);
+"#,
+    )
+    .unwrap();
+
+    // Human-readable output
+    let human = sqlcx_bin()
+        .args(["diff", "v1.sql", "v2.sql"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        human.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(human_stdout.contains("Dialect: postgres"), "{human_stdout}");
+    assert!(
+        human_stdout.contains("+1 -1 ~1 tables, +1 -0 ~1 enums"),
+        "{human_stdout}"
+    );
+    assert!(human_stdout.contains("[DESTRUCTIVE]"), "{human_stdout}");
+    assert!(human_stdout.contains("CREATE TABLE orgs"), "{human_stdout}");
+    assert!(
+        human_stdout.contains("ALTER TABLE users ALTER COLUMN bio SET NOT NULL;"),
+        "{human_stdout}"
+    );
+    assert!(
+        human_stdout.contains("DROP TABLE old_audit;"),
+        "{human_stdout}"
+    );
+
+    // JSON output (deterministic across repeated runs)
+    let json1 = sqlcx_bin()
+        .args(["diff", "v1.sql", "v2.sql", "--json"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        json1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&json1.stderr)
+    );
+    let json_text = String::from_utf8(json1.stdout).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(parsed["dialect"], "postgres");
+    assert_eq!(parsed["hasChanges"], true);
+    assert_eq!(parsed["summary"]["addedTables"], 1);
+    assert_eq!(parsed["summary"]["droppedTables"], 1);
+    assert_eq!(parsed["summary"]["alteredTables"], 1);
+    assert_eq!(parsed["summary"]["addedEnums"], 1);
+    assert_eq!(parsed["summary"]["alteredEnums"], 1);
+    assert_eq!(parsed["summary"]["hasDestructiveChanges"], true);
+    assert_eq!(parsed["tables"]["added"][0]["name"], "orgs");
+    assert_eq!(parsed["tables"]["dropped"][0], "old_audit");
+    assert_eq!(parsed["enums"]["altered"][0]["addedValues"][0], "suspended");
+    assert!(
+        !parsed["migrationPlan"]["statements"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let json2 = sqlcx_bin()
+        .args(["diff", "v1.sql", "v2.sql", "--json"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(json2.status.success());
+    assert_eq!(json_text, String::from_utf8(json2.stdout).unwrap());
+
+    // SQL-only output
+    let sql_out = sqlcx_bin()
+        .args(["diff", "v1.sql", "v2.sql", "--sql"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(sql_out.status.success());
+    let sql_text = String::from_utf8_lossy(&sql_out.stdout);
+    assert!(
+        sql_text.contains("ALTER TYPE user_status ADD VALUE 'suspended';"),
+        "{sql_text}"
+    );
+    assert!(sql_text.contains("DROP TABLE old_audit;"), "{sql_text}");
+
+    // Offline guarantee: zero disk writes
+    assert!(!dir.path().join(".sqlcx").exists());
+}
+
+#[test]
+fn cli_diff_supports_directories_dialects_and_identical_schemas() {
+    let dir = tempfile::tempdir().unwrap();
+    let v1_dir = dir.path().join("schema_v1");
+    let v2_dir = dir.path().join("schema_v2");
+    std::fs::create_dir_all(v1_dir.join("queries")).unwrap();
+    std::fs::create_dir_all(v2_dir.join("queries")).unwrap();
+
+    std::fs::write(
+        v1_dir.join("01_items.sql"),
+        "CREATE TABLE items (id INT AUTO_INCREMENT PRIMARY KEY, label VARCHAR(64) NOT NULL);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        v1_dir.join("queries/items.sql"),
+        "-- name: ListItems :many\nSELECT id, label FROM items;\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        v2_dir.join("01_items.sql"),
+        "CREATE TABLE items (id INT AUTO_INCREMENT PRIMARY KEY, label TEXT NULL, active TINYINT(1) NOT NULL);\n",
+    )
+    .unwrap();
+
+    let out = sqlcx_bin()
+        .args([
+            "diff",
+            "schema_v1",
+            "schema_v2",
+            "--parser",
+            "mysql",
+            "--json",
+        ])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["dialect"], "mysql");
+    assert_eq!(parsed["hasChanges"], true);
+    assert_eq!(
+        parsed["tables"]["altered"][0]["addedColumns"][0]["name"],
+        "active"
+    );
+
+    // Identical schema comparison
+    let same = sqlcx_bin()
+        .args(["diff", "schema_v1", "schema_v1", "--parser", "mysql"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(same.status.success());
+    assert!(
+        String::from_utf8_lossy(&same.stdout).contains("No schema differences detected."),
+        "{}",
+        String::from_utf8_lossy(&same.stdout)
+    );
+}
+
+#[test]
+fn cli_diff_errors_cleanly_on_missing_path_or_unknown_parser() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.sql"),
+        "CREATE TABLE t (id SERIAL PRIMARY KEY);",
+    )
+    .unwrap();
+
+    let missing = sqlcx_bin()
+        .args(["diff", "a.sql", "missing.sql", "--json"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("schema path does not exist"));
+
+    let bad_parser = sqlcx_bin()
+        .args(["diff", "a.sql", "a.sql", "--parser", "oracle"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!bad_parser.status.success());
+    assert!(String::from_utf8_lossy(&bad_parser.stderr).contains("unknown parser"));
 }

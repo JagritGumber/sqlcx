@@ -8,5 +8,5 @@ pub mod pipeline;
 
 pub use pipeline::{
     InspectQuerySignature, InspectReport, InspectSummary, InspectTargetSummary, PipelineMode,
-    inspect_project, run_pipeline, run_pipeline_with_mode,
+    diff_schema_paths, inspect_project, run_pipeline, run_pipeline_with_mode,
 };

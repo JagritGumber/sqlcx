@@ -1,12 +1,14 @@
 #[cfg(feature = "migrate")]
 mod migrate_cmd;
 
+use std::path::PathBuf;
+
 use clap::{Parser, Subcommand};
 use schemars::schema_for;
 use sqlcx_core::config::SqlcxConfig;
 #[cfg(feature = "migrate")]
 use sqlcx_core::config::load_config;
-use sqlcx_orm::{PipelineMode, inspect_project, run_pipeline_with_mode};
+use sqlcx_orm::{PipelineMode, diff_schema_paths, inspect_project, run_pipeline_with_mode};
 
 #[derive(Parser)]
 #[command(
@@ -34,6 +36,22 @@ enum Commands {
         /// Output structured JSON to stdout
         #[arg(long)]
         json: bool,
+    },
+    /// Compare two SQL schemas (files or directories) and generate a migration plan offline
+    Diff {
+        /// Baseline (old) SQL schema file or directory
+        from: PathBuf,
+        /// Target (new) SQL schema file or directory
+        to: PathBuf,
+        /// SQL dialect parser (postgres, mysql, sqlite); defaults to sqlcx.toml parser or postgres
+        #[arg(long)]
+        parser: Option<String>,
+        /// Output structured JSON diff report to stdout
+        #[arg(long, conflicts_with = "sql")]
+        json: bool,
+        /// Output only the generated SQL migration plan to stdout
+        #[arg(long, conflicts_with = "json")]
+        sql: bool,
     },
     /// Scaffold a new sqlcx project
     Init,
@@ -73,6 +91,24 @@ fn run(cli: Cli) -> sqlcx_core::error::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print!("{}", report.format_human());
+            }
+            Ok(())
+        }
+        Commands::Diff {
+            from,
+            to,
+            parser,
+            json,
+            sql,
+        } => {
+            let cwd = std::env::current_dir()?;
+            let diff = diff_schema_paths(&from, &to, parser.as_deref(), &cwd)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&diff)?);
+            } else if sql {
+                print!("{}", diff.format_migration_sql());
+            } else {
+                print!("{}", diff.format_human());
             }
             Ok(())
         }

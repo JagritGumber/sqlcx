@@ -11,6 +11,7 @@ use crate::parser::ddl::{
     TableConstraint, extract_create_table_blocks, parse_column_flags, parse_table_constraint,
     push_unique_constraint, push_unique_pk, read_sql_ident, split_table_body_items,
 };
+use crate::parser::diagnostics::ensure_query_diagnostics_clean;
 use crate::parser::expr::SqlDialect;
 use crate::parser::joins::parse_join_clauses;
 use crate::parser::{
@@ -259,6 +260,23 @@ impl DatabaseParser for SqliteParser {
 
             let table = find_from_table_in_sql(main_sql, effective_tables);
             let alias_map = parse_join_clauses(main_sql, effective_tables, source_file).ok();
+
+            let empty_scopes: &[(usize, usize, Vec<TableDef>)] = &[];
+            let cte_scopes = cte_res
+                .as_ref()
+                .map(|r| r.cte_scopes.as_slice())
+                .unwrap_or(empty_scopes);
+            ensure_query_diagnostics_clean(
+                &block.name,
+                &block.comments,
+                main_sql,
+                cte_scopes,
+                &block.sql,
+                effective_tables,
+                &param_indices,
+                false,
+                source_file,
+            )?;
 
             let mut inferred_cols = HashMap::new();
             if let Some(res) = &cte_res {
@@ -746,5 +764,33 @@ SELECT slug FROM orgs;
         let diff = &queries[1];
         assert_eq!(diff.returns.len(), 1);
         assert_eq!(diff.returns[0].name, "name");
+    }
+
+    #[test]
+    fn reports_sqlite_query_diagnostics() {
+        let parser = SqliteParser::new();
+        let (tables, enums) = parser.parse_schema(join_schema()).unwrap();
+
+        let err = parser
+            .parse_queries(
+                "-- name: MissingTable :many\nSELECT id FROM no_such_table;",
+                &tables,
+                &enums,
+                "q.sql",
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[unresolved_table]"), "{err}");
+
+        let err = parser
+            .parse_queries(
+                "-- name: BadInsert :exec\nINSERT INTO users (name, nonexistent) VALUES (?, ?);",
+                &tables,
+                &enums,
+                "q.sql",
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[unknown_column]"), "{err}");
     }
 }

@@ -11,6 +11,7 @@ use crate::parser::ddl::{
     TableConstraint, extract_create_table_blocks, parse_column_flags, parse_table_constraint,
     push_unique_constraint, push_unique_pk, read_sql_ident, split_table_body_items,
 };
+use crate::parser::diagnostics::ensure_query_diagnostics_clean;
 use crate::parser::expr::SqlDialect;
 use crate::parser::joins::parse_join_clauses;
 use crate::parser::{
@@ -450,6 +451,23 @@ impl DatabaseParser for PostgresParser {
             let table = find_from_table_in_sql(main_sql, effective_tables);
             let alias_map = parse_join_clauses(main_sql, effective_tables, source_file).ok();
             let param_indices = extract_param_indices(&block.sql);
+
+            let empty_scopes: &[(usize, usize, Vec<TableDef>)] = &[];
+            let cte_scopes = cte_res
+                .as_ref()
+                .map(|r| r.cte_scopes.as_slice())
+                .unwrap_or(empty_scopes);
+            ensure_query_diagnostics_clean(
+                &block.name,
+                &block.comments,
+                main_sql,
+                cte_scopes,
+                &block.sql,
+                effective_tables,
+                &param_indices,
+                true,
+                source_file,
+            )?;
 
             let mut inferred_cols = HashMap::new();
             if let Some(res) = &cte_res {
@@ -1260,5 +1278,43 @@ SELECT slug FROM orgs;
         assert_eq!(diff.returns.len(), 1);
         assert_eq!(diff.returns[0].name, "name");
         assert!(!diff.returns[0].nullable);
+    }
+
+    #[test]
+    fn reports_structured_query_diagnostics_for_tables_columns_joins_and_params() {
+        let parser = PostgresParser::new();
+        let (tables, enums) = parser.parse_schema(join_schema()).unwrap();
+
+        let bad_table = "-- name: MissingTable :many\nSELECT id FROM ghost_table;";
+        let err = parser
+            .parse_queries(bad_table, &tables, &enums, "q.sql")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[unresolved_table]"), "{err}");
+        assert!(err.contains("ghost_table"), "{err}");
+
+        let bad_col = "-- name: MissingCol :many\nSELECT id, bogus FROM users;";
+        let err = parser
+            .parse_queries(bad_col, &tables, &enums, "q.sql")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[unknown_column]"), "{err}");
+        assert!(err.contains("bogus"), "{err}");
+
+        let ambig_join = "-- name: AmbigJoin :many\nSELECT id, o.slug FROM users u INNER JOIN orgs o ON u.org_id = o.id;";
+        let err = parser
+            .parse_queries(ambig_join, &tables, &enums, "q.sql")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[ambiguous_column]"), "{err}");
+        assert!(err.contains("`id`"), "{err}");
+
+        let param_gap = "-- name: ParamGap :one\nSELECT id FROM users WHERE id = $1 AND name = $3;";
+        let err = parser
+            .parse_queries(param_gap, &tables, &enums, "q.sql")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[parameter_gap]"), "{err}");
+        assert!(err.contains("missing $2"), "{err}");
     }
 }

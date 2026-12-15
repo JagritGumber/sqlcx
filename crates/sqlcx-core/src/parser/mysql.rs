@@ -11,6 +11,7 @@ use crate::parser::ddl::{
     TableConstraint, extract_create_table_blocks, parse_column_flags, parse_table_constraint,
     push_unique_constraint, push_unique_pk, read_sql_ident, split_table_body_items,
 };
+use crate::parser::diagnostics::ensure_query_diagnostics_clean;
 use crate::parser::expr::SqlDialect;
 use crate::parser::joins::parse_join_clauses;
 use crate::parser::{
@@ -308,6 +309,23 @@ impl DatabaseParser for MySqlParser {
 
             let table = find_from_table_in_sql(main_sql, effective_tables);
             let alias_map = parse_join_clauses(main_sql, effective_tables, source_file).ok();
+
+            let empty_scopes: &[(usize, usize, Vec<TableDef>)] = &[];
+            let cte_scopes = cte_res
+                .as_ref()
+                .map(|r| r.cte_scopes.as_slice())
+                .unwrap_or(empty_scopes);
+            ensure_query_diagnostics_clean(
+                &block.name,
+                &block.comments,
+                main_sql,
+                cte_scopes,
+                &block.sql,
+                effective_tables,
+                &param_indices,
+                false,
+                source_file,
+            )?;
 
             let mut inferred_cols = HashMap::new();
             if let Some(res) = &cte_res {
@@ -783,5 +801,33 @@ SELECT id, NULL FROM orgs WHERE slug = ?;
         assert_eq!(q.params.len(), 2);
         assert_eq!(q.params[0].name, "name");
         assert_eq!(q.params[1].name, "slug");
+    }
+
+    #[test]
+    fn reports_mysql_query_diagnostics() {
+        let parser = MySqlParser::new();
+        let (tables, enums) = parser.parse_schema(join_schema()).unwrap();
+
+        let err = parser
+            .parse_queries(
+                "-- name: BadJoin :many\nSELECT id, o.slug FROM users u JOIN orgs o ON u.org_id = o.id;",
+                &tables,
+                &enums,
+                "q.sql",
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[ambiguous_column]"), "{err}");
+
+        let err = parser
+            .parse_queries(
+                "-- name: BadOverride :one\n-- @param $2 ghost\nSELECT id FROM users WHERE id = ?;",
+                &tables,
+                &enums,
+                "q.sql",
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[parameter_gap]"), "{err}");
     }
 }

@@ -5,10 +5,11 @@ use regex::Regex;
 
 use crate::error::Result;
 use crate::ir::{ColumnDef, EnumDef, QueryDef, SqlType, SqlTypeCategory, TableDef};
-use crate::parser::joins::{has_outer_join, resolve_multi_table_columns};
+use crate::parser::joins::{has_outer_join, parse_join_clauses, resolve_multi_table_columns};
 use crate::parser::{
-    DatabaseParser, apply_column_annotations, build_params, ensure_supported_select_expr,
-    make_unknown_column, split_column_defs, split_query_blocks,
+    DatabaseParser, InferredParamCol, apply_column_annotations, build_params,
+    ensure_supported_select_expr, extract_insert_cols_and_values, make_unknown_column,
+    mask_sql_string_literals, split_column_defs, split_query_blocks,
 };
 
 // ── Static regex patterns ────────────────────────────────────────────────────
@@ -67,16 +68,9 @@ static TABLE_RE_FALLBACK: LazyLock<Regex> = LazyLock::new(|| {
 static TABLE_PK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^PRIMARY\s+KEY\s*\(\s*([\w\s,`]+)\s*\)").unwrap());
 
-static INSERT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)INSERT\s+INTO\s+`?\w+`?\s*\(\s*([\w\s,`]+)\s*\)\s*VALUES\s*\(\s*([?,\s]+)\s*\)",
-    )
-    .unwrap()
-});
-
 static WHERE_PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:(\w+)\s*\(\s*(\w+)\s*\)|(\w+))\s*(?:=|!=|<>|<=?|>=?|(?:NOT\s+)?(?:I?LIKE|IN|IS))\s*\?",
+        r"(?i)(?:(\w+)\s*\(\s*(?:`?(\w+)`?\.)?`?(\w+)`?\s*\)|(?:`?(\w+)`?\.)?`?(\w+)`?)\s*(?:=|!=|<>|<=?|>=?|(?:NOT\s+)?(?:I?LIKE|IN|IS))\s*\?",
     )
     .unwrap()
 });
@@ -352,11 +346,12 @@ fn parse_schema_tables(sql: &str) -> Vec<TableDef> {
 
 // ── Query parsing ────────────────────────────────────────────────────────────
 
-/// Count `?` placeholders left-to-right, returning 1-based indices.
+/// Count `?` placeholders left-to-right (outside string literals), returning 1-based indices.
 fn extract_param_indices(sql: &str) -> Vec<u32> {
+    let masked = mask_sql_string_literals(sql);
     let mut count = 0u32;
     let mut indices = Vec::new();
-    for ch in sql.chars() {
+    for ch in masked.chars() {
         if ch == '?' {
             count += 1;
             indices.push(count);
@@ -366,30 +361,27 @@ fn extract_param_indices(sql: &str) -> Vec<u32> {
 }
 
 /// For MySQL `?` placeholders, infer which column each `?` maps to.
-fn infer_param_columns(sql: &str) -> HashMap<u32, String> {
+fn infer_param_columns(sql: &str) -> HashMap<u32, InferredParamCol> {
+    let masked = mask_sql_string_literals(sql);
     let mut result = HashMap::new();
 
-    // INSERT pattern: INSERT INTO tbl (col1, col2) VALUES (?, ?)
-    if let Some(cap) = INSERT_RE.captures(sql) {
-        let cols: Vec<String> = cap[1]
-            .split(',')
-            .map(|s| s.trim().trim_matches('`').to_lowercase())
-            .collect();
-        // Count ?'s in the VALUES clause
-        let values_str = &cap[2];
+    // INSERT pattern: supports literals and function calls alongside `?` in VALUES
+    if let Some((cols, values)) = extract_insert_cols_and_values(&masked) {
         let mut idx = 0u32;
-        for ch in values_str.chars() {
-            if ch == '?' {
-                idx += 1;
-                if (idx as usize) <= cols.len() {
-                    result.insert(idx, cols[idx as usize - 1].clone());
+        for (i, val_expr) in values.iter().enumerate() {
+            for ch in val_expr.chars() {
+                if ch == '?' {
+                    idx += 1;
+                    if let Some(col) = cols.get(i) {
+                        result.insert(idx, InferredParamCol::new(None, col.clone()));
+                    }
                 }
             }
         }
         return result;
     }
 
-    // WHERE/SET pattern: col = ? or col LIKE ?
+    // WHERE/SET pattern: col = ? or alias.col = ? or FUNC(alias.col) = ?
     let sql_keywords: std::collections::HashSet<&str> = [
         "not", "and", "or", "where", "set", "when", "then", "else", "case", "between", "exists",
         "any", "all", "some", "having",
@@ -397,27 +389,27 @@ fn infer_param_columns(sql: &str) -> HashMap<u32, String> {
     .into_iter()
     .collect();
 
-    // We need to count ? positions to get the right index
+    // Track byte positions of `?` outside string literals to compute 1-based index
     let mut question_positions: Vec<usize> = Vec::new();
-    for (i, ch) in sql.char_indices() {
+    for (i, ch) in masked.char_indices() {
         if ch == '?' {
             question_positions.push(i);
         }
     }
 
-    for cap in WHERE_PARAM_RE.captures_iter(sql) {
-        // Find which ? this match refers to by position
+    for cap in WHERE_PARAM_RE.captures_iter(&masked) {
         let match_end = cap.get(0).unwrap().end();
-        // The ? is at match_end - 1
         let q_pos = match_end - 1;
         if let Some(idx_0based) = question_positions.iter().position(|&p| p == q_pos) {
             let idx = (idx_0based + 1) as u32;
-            if cap.get(1).is_some() && cap.get(2).is_some() {
-                result.insert(idx, cap[2].to_lowercase());
-            } else if let Some(m) = cap.get(3) {
+            if cap.get(1).is_some() && cap.get(3).is_some() {
+                let qualifier = cap.get(2).map(|m| m.as_str().to_lowercase());
+                result.insert(idx, InferredParamCol::new(qualifier, cap[3].to_lowercase()));
+            } else if let Some(m) = cap.get(5) {
                 let word = m.as_str().to_lowercase();
                 if !sql_keywords.contains(word.as_str()) {
-                    result.insert(idx, word);
+                    let qualifier = cap.get(4).map(|q| q.as_str().to_lowercase());
+                    result.insert(idx, InferredParamCol::new(qualifier, word));
                 }
             }
         }
@@ -531,9 +523,20 @@ impl DatabaseParser for MySqlParser {
 
         for block in blocks {
             let table = find_from_table(&block.sql, tables);
+            let alias_map = if has_outer_join(&block.sql) {
+                parse_join_clauses(&block.sql, tables, source_file).ok()
+            } else {
+                None
+            };
             let param_indices = extract_param_indices(&block.sql);
             let inferred_cols = infer_param_columns(&block.sql);
-            let params = build_params(&block.comments, table, param_indices, inferred_cols);
+            let params = build_params(
+                &block.comments,
+                table,
+                alias_map.as_ref(),
+                param_indices,
+                inferred_cols,
+            );
             let returns = resolve_return_columns(&block.sql, table, tables, source_file)?;
 
             let clean_sql = block
@@ -764,5 +767,42 @@ CREATE TABLE articles (
             .find(|c| c.name == "settings")
             .unwrap();
         assert!(settings.sql_type.json_shape.is_some());
+    }
+
+    #[test]
+    fn ignores_qmark_inside_string_literals_and_infers_mixed_insert() {
+        let parser = MySqlParser::new();
+        let (tables, enums) = parser.parse_schema(SCHEMA_SQL).unwrap();
+        let sql = "-- name: FindNonQuestion :many\nSELECT id, name FROM users WHERE bio != 'why?' AND id = ?;\n\n-- name: InsertMixed :exec\nINSERT INTO users (name, role, email) VALUES (?, 'user', ?);";
+        let queries = parser.parse_queries(sql, &tables, &enums, "q.sql").unwrap();
+
+        assert_eq!(queries[0].params.len(), 1);
+        assert_eq!(queries[0].params[0].name, "id");
+        assert_eq!(
+            queries[0].params[0].sql_type.category,
+            SqlTypeCategory::Number
+        );
+
+        assert_eq!(queries[1].params.len(), 2);
+        assert_eq!(queries[1].params[0].name, "name");
+        assert_eq!(queries[1].params[1].name, "email");
+        assert_eq!(
+            queries[1].params[1].sql_type.category,
+            SqlTypeCategory::String
+        );
+    }
+
+    #[test]
+    fn inner_join_resolves_qualified_where_param_from_joined_table() {
+        let parser = MySqlParser::new();
+        let (tables, enums) = parser.parse_schema(join_schema()).unwrap();
+        let sql = "-- name: FindByOrgSlug :many\nSELECT u.name, o.slug FROM users u INNER JOIN orgs o ON u.org_id = o.id WHERE o.slug = ?;";
+        let queries = parser.parse_queries(sql, &tables, &enums, "q.sql").unwrap();
+        assert_eq!(queries[0].params.len(), 1);
+        assert_eq!(queries[0].params[0].name, "slug");
+        assert_eq!(
+            queries[0].params[0].sql_type.category,
+            SqlTypeCategory::String
+        );
     }
 }

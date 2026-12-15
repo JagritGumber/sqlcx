@@ -14,6 +14,7 @@ use crate::ir::{
     ColumnDef, EnumDef, ParamDef, QueryCommand, QueryDef, SqlType, SqlTypeCategory, TableDef,
 };
 use crate::param_naming::{RawParam, resolve_param_names};
+use crate::parser::joins::AliasMap;
 
 pub trait DatabaseParser {
     fn parse_schema(&self, sql: &str) -> Result<(Vec<TableDef>, Vec<EnumDef>)>;
@@ -54,7 +55,97 @@ pub(crate) fn ensure_supported_select_expr(expr: &str, source_file: &str) -> Res
 static QUERY_HEADER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"--\s*name:\s*(\w+)\s+:(one|many|execresult|exec)").unwrap());
 
+static INSERT_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?is)\bINSERT\s+INTO\s+[`"\[]?\w+[`"\]]?\s*\(\s*([\w\s,`"\[\]]+)\s*\)\s*VALUES\s*\("#,
+    )
+    .unwrap()
+});
+
 // ── Shared utilities ─────────────────────────────────────────────────────────
+
+/// Mask the contents of single-quoted SQL string literals with ASCII spaces of
+/// the exact same byte length (preserving `''` escaped quotes). All byte
+/// offsets outside string literals stay identical to the original SQL.
+pub(crate) fn mask_sql_string_literals(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    let mut in_string = false;
+
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            if in_string && chars.peek() == Some(&'\'') {
+                // Escaped quote `''` inside string literal: replace both with spaces
+                chars.next();
+                out.push_str("  ");
+                continue;
+            }
+            in_string = !in_string;
+            out.push('\'');
+            continue;
+        }
+        if in_string {
+            for _ in 0..c.len_utf8() {
+                out.push(' ');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+
+    out
+}
+
+/// Extract column list and per-value expression list from an `INSERT INTO tbl (cols) VALUES (...)`
+/// statement, supporting arbitrary expressions (functions, literals, nested parens) inside VALUES.
+pub(crate) fn extract_insert_cols_and_values(
+    masked_sql: &str,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let cap = INSERT_HEADER_RE.captures(masked_sql)?;
+    let cols: Vec<String> = cap[1]
+        .split(',')
+        .map(|s| {
+            s.trim()
+                .trim_matches(|c| matches!(c, '`' | '"' | '[' | ']'))
+                .to_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let values_start = cap.get(0)?.end();
+    let tail = &masked_sql[values_start..];
+    let mut depth = 1i32;
+    let mut end_offset = None;
+    for (idx, ch) in tail.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end_offset = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let values_body = &tail[..end_offset?];
+    let values = split_column_defs(values_body);
+    Some((cols, values))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct InferredParamCol {
+    pub qualifier: Option<String>,
+    pub column: String,
+}
+
+impl InferredParamCol {
+    pub(crate) fn new(qualifier: Option<String>, column: String) -> Self {
+        Self { qualifier, column }
+    }
+}
 
 /// Split CREATE TABLE body by commas, respecting nested parens.
 pub(crate) fn split_column_defs(body: &str) -> Vec<String> {
@@ -158,8 +249,9 @@ pub(crate) fn split_query_blocks(sql: &str) -> Vec<QueryBlock> {
 pub(crate) fn build_params(
     comments: &str,
     table: Option<&TableDef>,
+    alias_map: Option<&AliasMap<'_>>,
     param_indices: Vec<u32>,
-    inferred_cols: HashMap<u32, String>,
+    inferred_cols: HashMap<u32, InferredParamCol>,
 ) -> Vec<ParamDef> {
     if param_indices.is_empty() {
         return Vec::new();
@@ -171,7 +263,7 @@ pub(crate) fn build_params(
         .iter()
         .map(|&idx| RawParam {
             index: idx,
-            column: inferred_cols.get(&idx).cloned(),
+            column: inferred_cols.get(&idx).map(|c| c.column.clone()),
             r#override: ann.param_overrides.get(&idx).cloned(),
         })
         .collect();
@@ -182,11 +274,15 @@ pub(crate) fn build_params(
         .iter()
         .enumerate()
         .map(|(i, &idx)| {
-            let col_name = inferred_cols.get(&idx);
-            let sql_type = if let (Some(tbl), Some(cn)) = (table, col_name) {
-                tbl.columns
-                    .iter()
-                    .find(|c| c.name == *cn)
+            let inferred = inferred_cols.get(&idx);
+            let sql_type = if let Some(inf) = inferred {
+                let target_table = inf
+                    .qualifier
+                    .as_deref()
+                    .and_then(|q| alias_map.and_then(|m| m.lookup(q).copied()))
+                    .or(table);
+                target_table
+                    .and_then(|tbl| tbl.columns.iter().find(|c| c.name == inf.column))
                     .map(|c| c.sql_type.clone())
                     .unwrap_or_else(make_unknown_type)
             } else {

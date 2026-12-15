@@ -5,10 +5,11 @@ use regex::Regex;
 
 use crate::error::Result;
 use crate::ir::{ColumnDef, EnumDef, QueryDef, SqlType, SqlTypeCategory, TableDef};
-use crate::parser::joins::{has_outer_join, resolve_multi_table_columns};
+use crate::parser::joins::{has_outer_join, parse_join_clauses, resolve_multi_table_columns};
 use crate::parser::{
-    DatabaseParser, apply_column_annotations, build_params, ensure_supported_select_expr,
-    make_unknown_column, split_column_defs, split_query_blocks,
+    DatabaseParser, InferredParamCol, apply_column_annotations, build_params,
+    ensure_supported_select_expr, extract_insert_cols_and_values, make_unknown_column,
+    mask_sql_string_literals, split_column_defs, split_query_blocks,
 };
 
 // ── Static regex patterns ────────────────────────────────────────────────────
@@ -28,7 +29,8 @@ static CONSTRAINT_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static COL_NAME_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\w+)\s+").unwrap());
 
-static COL_TYPE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\w+(?:\[\])?)").unwrap());
+static COL_TYPE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\w+)(?:\s*\([^)]*\))?(\[\])?").unwrap());
 
 static NOT_NULL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bNOT\s+NULL\b").unwrap());
 
@@ -49,14 +51,9 @@ static TABLE_PK_RE: LazyLock<Regex> =
 
 static PARAM_INDEX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$(\d+)").unwrap());
 
-static INSERT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)INSERT\s+INTO\s+\w+\s*\(\s*([\w\s,]+)\s*\)\s*VALUES\s*\(\s*([\$\d\s,]+)\s*\)")
-        .unwrap()
-});
-
 static WHERE_PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:(\w+)\s*\(\s*(\w+)\s*\)|(\w+))\s*(?:=|!=|<>|<=?|>=?|(?:NOT\s+)?(?:I?LIKE|IN|IS))\s*\$(\d+)",
+        r"(?i)(?:(\w+)\s*\(\s*(?:(\w+)\.)?(\w+)\s*\)|(?:(\w+)\.)?(\w+))\s*(?:=|!=|<>|<=?|>=?|(?:NOT\s+)?(?:I?LIKE|IN|IS))\s*\$(\d+)",
     )
     .unwrap()
 });
@@ -82,9 +79,9 @@ fn type_category(normalized: &str) -> Option<SqlTypeCategory> {
         "text" | "varchar" | "char" | "character varying" | "character" | "name" => {
             Some(SqlTypeCategory::String)
         }
-        "integer" | "int" | "int2" | "int4" | "int8" | "smallint" | "bigint" | "serial"
-        | "bigserial" | "real" | "double precision" | "numeric" | "decimal" | "float"
-        | "float4" | "float8" => Some(SqlTypeCategory::Number),
+        "integer" | "int" | "int2" | "int4" | "int8" | "smallint" | "bigint" | "smallserial"
+        | "serial" | "bigserial" | "real" | "double precision" | "numeric" | "decimal"
+        | "float" | "float4" | "float8" => Some(SqlTypeCategory::Number),
         "boolean" | "bool" => Some(SqlTypeCategory::Boolean),
         "timestamp"
         | "timestamptz"
@@ -101,7 +98,7 @@ fn type_category(normalized: &str) -> Option<SqlTypeCategory> {
 }
 
 fn is_serial(normalized: &str) -> bool {
-    matches!(normalized, "serial" | "bigserial")
+    matches!(normalized, "smallserial" | "serial" | "bigserial")
 }
 
 fn resolve_sql_type(raw: &str, enum_names: &HashSet<String>) -> SqlType {
@@ -206,22 +203,48 @@ fn parse_column_line(line: &str, enum_names: &HashSet<String>) -> Option<ParsedC
     let col_name = name_cap[1].to_lowercase();
     let after_name = &line[name_cap[0].len()..];
 
-    // Determine the type - check multi-word types first
+    // Determine the type - check multi-word types first, tracking matched byte length safely.
     let mut raw_type: Option<String> = None;
+    let mut matched_len = 0usize;
     for mwt in MULTI_WORD_TYPES {
-        if after_name.to_lowercase().starts_with(mwt) {
-            raw_type = Some(mwt.to_string());
+        if after_name.len() >= mwt.len()
+            && after_name.is_char_boundary(mwt.len())
+            && after_name[..mwt.len()].eq_ignore_ascii_case(mwt)
+        {
+            let mut end = mwt.len();
+            // Optional length/precision e.g. CHARACTER VARYING(255)
+            let tail = &after_name[end..];
+            if let Some(paren_start) = tail.find('(')
+                && tail[..paren_start].chars().all(|c| c.is_ascii_whitespace())
+                && let Some(paren_end) = tail[paren_start..].find(')')
+            {
+                end += paren_start + paren_end + 1;
+            }
+            if after_name[end..].starts_with("[]") {
+                end += 2;
+                raw_type = Some(format!("{mwt}[]"));
+            } else {
+                raw_type = Some((*mwt).to_string());
+            }
+            matched_len = end;
             break;
         }
     }
     if raw_type.is_none()
         && let Some(cap) = COL_TYPE_RE.captures(after_name)
     {
-        raw_type = Some(cap[1].to_string());
+        let base = &cap[1];
+        let is_array = cap.get(2).is_some();
+        raw_type = Some(if is_array {
+            format!("{base}[]")
+        } else {
+            base.to_string()
+        });
+        matched_len = cap[0].len();
     }
     let raw_type = raw_type.unwrap_or_else(|| "unknown".to_string());
 
-    let rest = &after_name[raw_type.len()..];
+    let rest = &after_name[matched_len..];
 
     let is_not_null = NOT_NULL_RE.is_match(rest);
     let has_default_kw = DEFAULT_RE.is_match(rest);
@@ -349,9 +372,12 @@ fn parse_schema_tables(sql: &str, enum_names: &HashSet<String>) -> Vec<TableDef>
 // ── Query parsing ────────────────────────────────────────────────────────────
 
 fn extract_param_indices(sql: &str) -> Vec<u32> {
+    let masked = mask_sql_string_literals(sql);
     let mut indices: HashSet<u32> = HashSet::new();
-    for cap in PARAM_INDEX_RE.captures_iter(sql) {
-        if let Ok(idx) = cap[1].parse::<u32>() {
+    for cap in PARAM_INDEX_RE.captures_iter(&masked) {
+        if let Ok(idx) = cap[1].parse::<u32>()
+            && idx > 0
+        {
             indices.insert(idx);
         }
     }
@@ -360,26 +386,27 @@ fn extract_param_indices(sql: &str) -> Vec<u32> {
     sorted
 }
 
-fn infer_param_columns(sql: &str) -> HashMap<u32, String> {
+fn infer_param_columns(sql: &str) -> HashMap<u32, InferredParamCol> {
+    let masked = mask_sql_string_literals(sql);
     let mut result = HashMap::new();
 
-    // INSERT pattern
-    if let Some(cap) = INSERT_RE.captures(sql) {
-        let cols: Vec<String> = cap[1].split(',').map(|s| s.trim().to_lowercase()).collect();
-        let params: Vec<u32> = PARAM_INDEX_RE
-            .captures_iter(&cap[2])
-            .filter_map(|m| m[1].parse().ok())
-            .collect();
-
-        for (i, idx) in params.iter().enumerate() {
-            if i < cols.len() {
-                result.insert(*idx, cols[i].clone());
+    // INSERT pattern (handles literals and function calls in VALUES)
+    if let Some((cols, values)) = extract_insert_cols_and_values(&masked) {
+        for (i, val_expr) in values.iter().enumerate() {
+            if let Some(col) = cols.get(i) {
+                for cap in PARAM_INDEX_RE.captures_iter(val_expr) {
+                    if let Ok(idx) = cap[1].parse::<u32>()
+                        && idx > 0
+                    {
+                        result.insert(idx, InferredParamCol::new(None, col.clone()));
+                    }
+                }
             }
         }
         return result;
     }
 
-    // WHERE/SET pattern
+    // WHERE/SET pattern (handles optional qualifier e.g. `o.slug = $1` and `FUNC(u.email) = $1`)
     let sql_keywords: HashSet<&str> = [
         "not", "and", "or", "where", "set", "when", "then", "else", "case", "between", "exists",
         "any", "all", "some", "having",
@@ -387,15 +414,19 @@ fn infer_param_columns(sql: &str) -> HashMap<u32, String> {
     .into_iter()
     .collect();
 
-    for cap in WHERE_PARAM_RE.captures_iter(sql) {
-        if let Ok(idx) = cap[4].parse::<u32>() {
-            if cap.get(1).is_some() && cap.get(2).is_some() {
-                // FUNC(col) pattern
-                result.insert(idx, cap[2].to_lowercase());
-            } else if let Some(m) = cap.get(3) {
+    for cap in WHERE_PARAM_RE.captures_iter(&masked) {
+        if let Ok(idx) = cap[6].parse::<u32>()
+            && idx > 0
+        {
+            if cap.get(1).is_some() && cap.get(3).is_some() {
+                let qualifier = cap.get(2).map(|m| m.as_str().to_lowercase());
+                let col = cap[3].to_lowercase();
+                result.insert(idx, InferredParamCol::new(qualifier, col));
+            } else if let Some(m) = cap.get(5) {
                 let word = m.as_str().to_lowercase();
                 if !sql_keywords.contains(word.as_str()) {
-                    result.insert(idx, word);
+                    let qualifier = cap.get(4).map(|q| q.as_str().to_lowercase());
+                    result.insert(idx, InferredParamCol::new(qualifier, word));
                 }
             }
         }
@@ -423,13 +454,28 @@ fn resolve_returning_columns(sql: &str, table: Option<&TableDef>) -> Option<Vec<
         cols_part
             .split(',')
             .map(|s| {
-                let name = s.trim().to_lowercase();
-                table
-                    .columns
-                    .iter()
-                    .find(|c| c.name == name)
-                    .cloned()
-                    .unwrap_or_else(|| make_unknown_column(&name))
+                let expr_lower = s.trim().to_lowercase();
+                if let Some(alias_cap) = ALIAS_RE.captures(&expr_lower) {
+                    let actual = &alias_cap[1];
+                    let alias = alias_cap[2].to_string();
+                    table
+                        .columns
+                        .iter()
+                        .find(|c| c.name == actual)
+                        .map(|c| {
+                            let mut col = c.clone();
+                            col.alias = Some(alias);
+                            col
+                        })
+                        .unwrap_or_else(|| make_unknown_column(actual))
+                } else {
+                    table
+                        .columns
+                        .iter()
+                        .find(|c| c.name == expr_lower)
+                        .cloned()
+                        .unwrap_or_else(|| make_unknown_column(&expr_lower))
+                }
             })
             .collect(),
     )
@@ -541,9 +587,20 @@ impl DatabaseParser for PostgresParser {
 
         for block in blocks {
             let table = find_from_table(&block.sql, tables);
+            let alias_map = if has_outer_join(&block.sql) {
+                parse_join_clauses(&block.sql, tables, source_file).ok()
+            } else {
+                None
+            };
             let param_indices = extract_param_indices(&block.sql);
             let inferred_cols = infer_param_columns(&block.sql);
-            let params = build_params(&block.comments, table, param_indices, inferred_cols);
+            let params = build_params(
+                &block.comments,
+                table,
+                alias_map.as_ref(),
+                param_indices,
+                inferred_cols,
+            );
             let returns = resolve_return_columns(&block.sql, table, tables, source_file)?;
 
             let clean_sql = block
@@ -729,16 +786,16 @@ mod tests {
     fn infer_insert_params() {
         let sql = "INSERT INTO users (name, email, bio) VALUES ($1, $2, $3)";
         let cols = infer_param_columns(sql);
-        assert_eq!(cols.get(&1), Some(&"name".to_string()));
-        assert_eq!(cols.get(&2), Some(&"email".to_string()));
-        assert_eq!(cols.get(&3), Some(&"bio".to_string()));
+        assert_eq!(cols.get(&1).map(|c| c.column.as_str()), Some("name"));
+        assert_eq!(cols.get(&2).map(|c| c.column.as_str()), Some("email"));
+        assert_eq!(cols.get(&3).map(|c| c.column.as_str()), Some("bio"));
     }
 
     #[test]
     fn infer_where_params() {
         let sql = "SELECT * FROM users WHERE id = $1";
         let cols = infer_param_columns(sql);
-        assert_eq!(cols.get(&1), Some(&"id".to_string()));
+        assert_eq!(cols.get(&1).map(|c| c.column.as_str()), Some("id"));
     }
 
     #[test]
@@ -912,5 +969,91 @@ CREATE TABLE articles (
             .find(|c| c.name == "metadata")
             .unwrap();
         assert!(metadata.sql_type.json_shape.is_some());
+    }
+
+    #[test]
+    fn parse_column_line_does_not_panic_on_short_unmatched_type() {
+        let enums = HashSet::new();
+        let parsed = parse_column_line("foo !", &enums).unwrap();
+        assert_eq!(parsed.col.name, "foo");
+        assert_eq!(parsed.col.sql_type.category, SqlTypeCategory::Unknown);
+    }
+
+    #[test]
+    fn parses_smallserial_and_parameterized_array_types() {
+        let parser = PostgresParser::new();
+        let schema = r#"
+CREATE TABLE metrics (
+  id SMALLSERIAL PRIMARY KEY,
+  codes VARCHAR(32)[] NOT NULL,
+  labels CHARACTER VARYING(64)[],
+  amount NUMERIC(10, 2) NOT NULL
+);
+"#;
+        let (tables, _) = parser.parse_schema(schema).unwrap();
+        let m = &tables[0];
+        let id = m.columns.iter().find(|c| c.name == "id").unwrap();
+        assert_eq!(id.sql_type.category, SqlTypeCategory::Number);
+        assert!(id.has_default);
+        assert!(!id.nullable);
+
+        let codes = m.columns.iter().find(|c| c.name == "codes").unwrap();
+        assert!(codes.sql_type.element_type.is_some());
+        assert_eq!(codes.sql_type.category, SqlTypeCategory::String);
+        assert!(!codes.nullable);
+
+        let labels = m.columns.iter().find(|c| c.name == "labels").unwrap();
+        assert!(labels.sql_type.element_type.is_some());
+        assert!(labels.nullable);
+
+        let amount = m.columns.iter().find(|c| c.name == "amount").unwrap();
+        assert_eq!(amount.sql_type.category, SqlTypeCategory::Number);
+        assert!(!amount.nullable);
+    }
+
+    #[test]
+    fn ignores_dollar_placeholders_inside_string_literals() {
+        let parser = PostgresParser::new();
+        let (tables, enums) = parser.parse_schema(SCHEMA_SQL).unwrap();
+        let sql = "-- name: FindPriced :many\nSELECT id, name FROM users WHERE bio != 'cost $100' AND name != 'O''Brien $2' AND id = $1;";
+        let queries = parser.parse_queries(sql, &tables, &enums, "q.sql").unwrap();
+        assert_eq!(queries[0].params.len(), 1);
+        assert_eq!(queries[0].params[0].index, 1);
+        assert_eq!(queries[0].params[0].name, "id");
+        assert_eq!(
+            queries[0].params[0].sql_type.category,
+            SqlTypeCategory::Number
+        );
+    }
+
+    #[test]
+    fn infers_insert_params_with_mixed_literals_and_functions() {
+        let parser = PostgresParser::new();
+        let (tables, enums) = parser.parse_schema(SCHEMA_SQL).unwrap();
+        let sql = "-- name: CreateActiveUser :one\nINSERT INTO users (name, status, email, created_at) VALUES ($1, 'active', $2, NOW()) RETURNING id AS user_id, email;";
+        let queries = parser.parse_queries(sql, &tables, &enums, "q.sql").unwrap();
+        let q = &queries[0];
+        assert_eq!(q.params.len(), 2);
+        assert_eq!(q.params[0].name, "name");
+        assert_eq!(q.params[0].sql_type.category, SqlTypeCategory::String);
+        assert_eq!(q.params[1].name, "email");
+        assert_eq!(q.params[1].sql_type.category, SqlTypeCategory::String);
+        assert_eq!(q.returns.len(), 2);
+        assert_eq!(q.returns[0].name, "id");
+        assert_eq!(q.returns[0].alias.as_deref(), Some("user_id"));
+        assert_eq!(q.returns[0].sql_type.category, SqlTypeCategory::Number);
+        assert_eq!(q.returns[1].name, "email");
+    }
+
+    #[test]
+    fn inner_join_resolves_qualified_where_param_type_from_joined_table() {
+        let parser = PostgresParser::new();
+        let (tables, enums) = parser.parse_schema(join_schema()).unwrap();
+        let sql = "-- name: FindByOrgSlug :many\nSELECT u.id AS user_id, o.slug FROM users u INNER JOIN orgs o ON u.org_id = o.id WHERE o.slug = $1;";
+        let queries = parser.parse_queries(sql, &tables, &enums, "q.sql").unwrap();
+        let q = &queries[0];
+        assert_eq!(q.params.len(), 1);
+        assert_eq!(q.params[0].name, "slug");
+        assert_eq!(q.params[0].sql_type.category, SqlTypeCategory::String);
     }
 }

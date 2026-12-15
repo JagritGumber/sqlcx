@@ -6,47 +6,31 @@ use regex::Regex;
 use crate::error::Result;
 use crate::ir::{ColumnDef, EnumDef, QueryDef, SqlType, SqlTypeCategory, TableDef};
 use crate::parser::cte::resolve_cte_context;
+use crate::parser::ddl::{
+    TableConstraint, extract_create_table_blocks, parse_column_flags, parse_table_constraint,
+    push_unique_constraint, push_unique_pk, read_sql_ident, split_table_body_items,
+};
 use crate::parser::joins::{parse_join_clauses, resolve_select_columns};
 use crate::parser::{
     DatabaseParser, apply_column_annotations, build_params, extract_qmark_positions,
     find_from_table_in_sql, infer_qmark_param_columns_in_span, mask_sql_string_literals,
     merge_inferred_params, resolve_inferred_param_types, resolve_returning_columns_in_sql,
-    split_column_defs, split_query_blocks,
+    split_query_blocks,
 };
 
 // ── Static regex patterns ────────────────────────────────────────────────────
 
 static BASE_TYPE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(\w+)").unwrap());
 
-static CONSTRAINT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(PRIMARY\s+KEY|CONSTRAINT|UNIQUE|CHECK|FOREIGN\s+KEY)").unwrap()
-});
-
-static COL_NAME_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^(?:`(\w+)`|"(\w+)"|\[(\w+)\]|(\w+))\s+"#).unwrap());
-
 static COL_TYPE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(\w+(?:\s*\([^)]*\))?)").unwrap());
 
-static NOT_NULL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bNOT\s+NULL\b").unwrap());
-
-static DEFAULT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bDEFAULT\b").unwrap());
-
-static PK_INLINE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bPRIMARY\s+KEY\b").unwrap());
-
-static UNIQUE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bUNIQUE\b").unwrap());
-
-static AUTO_INC_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bAUTOINCREMENT\b").unwrap());
-
-static TABLE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?is)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:`?(\w+)`?)\s*\(([\s\S]*?)\)\s*;")
-        .unwrap()
+static SQLITE_CONSTRAINT_KW_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?:CONSTRAINT|PRIMARY|NOT|NULL|UNIQUE|CHECK|DEFAULT|COLLATE|REFERENCES|GENERATED)\b",
+    )
+    .unwrap()
 });
-
-static TABLE_PK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^PRIMARY\s+KEY\s*\(\s*([\w\s,`]+)\s*\)").unwrap());
 
 // -- Type mapping --------------------------------------------------------
 
@@ -99,39 +83,24 @@ struct ParsedColumn {
 
 fn parse_column_line(line: &str) -> Option<ParsedColumn> {
     let line = line.trim();
-    if line.is_empty() {
+    if line.is_empty() || parse_table_constraint(line).is_some() {
         return None;
     }
 
-    // Skip constraint lines
-    if CONSTRAINT_RE.is_match(line) {
-        return None;
-    }
+    let (raw_col_name, after_ident) = read_sql_ident(line, 0)?;
+    let col_name = raw_col_name.to_lowercase();
+    let after_name = line[after_ident..].trim_start();
 
-    // Extract column name — may be backtick or bracket-quoted
-    let name_cap = COL_NAME_RE.captures(line)?;
-    let col_name = name_cap
-        .get(1)
-        .or_else(|| name_cap.get(2))
-        .or_else(|| name_cap.get(3))
-        .or_else(|| name_cap.get(4))?
-        .as_str()
-        .to_lowercase();
-    let after_name = &line[name_cap[0].len()..];
-
-    // Extract the type — simple word with optional (N)
-    let (raw_type, rest) = if let Some(cap) = COL_TYPE_RE.captures(after_name) {
+    // Extract the type (unless the column is untyped and starts directly with a constraint keyword).
+    let (raw_type, rest) = if SQLITE_CONSTRAINT_KW_RE.is_match(after_name) {
+        ("blob".to_string(), after_name)
+    } else if let Some(cap) = COL_TYPE_RE.captures(after_name) {
         (cap[1].to_string(), &after_name[cap[0].len()..])
     } else {
         ("blob".to_string(), after_name)
     };
 
-    let is_not_null = NOT_NULL_RE.is_match(rest);
-    let has_default_kw = DEFAULT_RE.is_match(rest);
-    let is_pk = PK_INLINE_RE.is_match(rest);
-    let is_unique = UNIQUE_RE.is_match(rest);
-    let is_auto_inc = AUTO_INC_RE.is_match(rest);
-
+    let flags = parse_column_flags(rest);
     let sql_type = resolve_sql_type(&raw_type);
 
     Some(ParsedColumn {
@@ -140,89 +109,51 @@ fn parse_column_line(line: &str) -> Option<ParsedColumn> {
             alias: None,
             source_table: None,
             sql_type,
-            nullable: !is_not_null,
-            has_default: has_default_kw || is_auto_inc,
+            nullable: !flags.is_not_null,
+            has_default: flags.has_default || flags.is_auto_inc || flags.is_generated,
         },
-        is_pk,
-        is_unique,
+        is_pk: flags.is_pk,
+        is_unique: flags.is_unique,
     })
 }
 
 fn parse_schema_tables(sql: &str) -> Vec<TableDef> {
     let mut tables = Vec::new();
 
-    for cap in TABLE_RE.captures_iter(sql) {
-        let table_name = cap[1].to_lowercase();
-        let body = &cap[2];
-
+    for block in extract_create_table_blocks(sql) {
         let mut columns = Vec::new();
         let mut primary_key: Vec<String> = Vec::new();
         let mut unique_constraints: Vec<Vec<String>> = Vec::new();
 
-        let raw_lines: Vec<&str> = body.lines().collect();
-        let mut pending_comment = String::new();
-        let mut non_comment_buf = String::new();
-        let mut comment_map: HashMap<usize, String> = HashMap::new();
-
-        for raw_line in &raw_lines {
-            let trimmed = raw_line.trim();
-            if trimmed.starts_with("--") {
-                if !pending_comment.is_empty() {
-                    pending_comment.push('\n');
+        for item in split_table_body_items(&block.body) {
+            match parse_table_constraint(&item.text) {
+                Some(TableConstraint::PrimaryKey(cols)) => {
+                    for col in cols {
+                        push_unique_pk(&mut primary_key, col);
+                    }
+                    continue;
                 }
-                pending_comment.push_str(trimmed);
-            } else {
-                let before = split_column_defs(&non_comment_buf)
-                    .iter()
-                    .filter(|d| !d.is_empty())
-                    .count();
-                if !non_comment_buf.is_empty() {
-                    non_comment_buf.push('\n');
+                Some(TableConstraint::Unique(cols)) => {
+                    push_unique_constraint(&mut unique_constraints, cols);
+                    continue;
                 }
-                non_comment_buf.push_str(raw_line);
-                let after = split_column_defs(&non_comment_buf)
-                    .iter()
-                    .filter(|d| !d.is_empty())
-                    .count();
-
-                if after > before && !pending_comment.is_empty() {
-                    comment_map.insert(before, pending_comment.clone());
-                    pending_comment.clear();
-                } else if after == before {
-                    // Still accumulating same def
-                } else {
-                    pending_comment.clear();
-                }
-            }
-        }
-
-        let lines = split_column_defs(&non_comment_buf);
-
-        for (i, line) in lines.iter().enumerate() {
-            let trimmed = line.trim();
-
-            // Table-level PRIMARY KEY constraint
-            if let Some(pk_cap) = TABLE_PK_RE.captures(trimmed) {
-                for col in pk_cap[1].split(',') {
-                    primary_key.push(col.trim().trim_matches('`').to_lowercase());
-                }
-                continue;
+                Some(TableConstraint::Other) => continue,
+                None => {}
             }
 
-            let Some(mut parsed) = parse_column_line(trimmed) else {
+            let Some(mut parsed) = parse_column_line(&item.text) else {
                 continue;
             };
 
-            // Apply annotations from comment above this column
-            if let Some(comment) = comment_map.get(&i) {
-                apply_column_annotations(&mut parsed.col, comment, trimmed);
+            if !item.leading_comments.is_empty() {
+                apply_column_annotations(&mut parsed.col, &item.leading_comments, &item.text);
             }
 
             if parsed.is_pk {
-                primary_key.push(parsed.col.name.clone());
+                push_unique_pk(&mut primary_key, parsed.col.name.clone());
             }
             if parsed.is_unique {
-                unique_constraints.push(vec![parsed.col.name.clone()]);
+                push_unique_constraint(&mut unique_constraints, vec![parsed.col.name.clone()]);
             }
             columns.push(parsed.col);
         }
@@ -235,7 +166,7 @@ fn parse_schema_tables(sql: &str) -> Vec<TableDef> {
         }
 
         tables.push(TableDef {
-            name: table_name,
+            name: block.name,
             columns,
             primary_key,
             unique_constraints,
@@ -663,5 +594,47 @@ WHERE u.name = ?;
         assert_eq!(q.params[0].sql_type.category, SqlTypeCategory::String);
         assert_eq!(q.params[1].name, "name");
         assert_eq!(q.params[1].sql_type.category, SqlTypeCategory::String);
+    }
+
+    #[test]
+    fn parses_complex_sqlite_ddl_with_strict_quoted_idents_and_constraints() {
+        let parser = SqliteParser::new();
+        let schema = r#"
+CREATE TABLE IF NOT EXISTS "audit_events" (
+  [tenant_id] INTEGER NOT NULL,
+  "seq" INTEGER NOT NULL,
+  `event_key` TEXT NOT NULL UNIQUE CHECK (length(`event_key`) > 0),
+  "note" TEXT DEFAULT 'a, b (NOT NULL)' CHECK ("note" IS NOT NULL OR [tenant_id] > 0),
+  "created_at" DATETIME NOT NULL DEFAULT (datetime('now')),
+  "summary" TEXT GENERATED ALWAYS AS (`event_key` || ':ok') STORED,
+  CONSTRAINT [pk_audit] PRIMARY KEY ([tenant_id], "seq"),
+  CONSTRAINT "uq_tenant_key" UNIQUE ([tenant_id], `event_key`),
+  CHECK ("seq" >= 0)
+) STRICT, WITHOUT ROWID;
+"#;
+        let (tables, _) = parser.parse_schema(schema).unwrap();
+        assert_eq!(tables.len(), 1);
+        let t = &tables[0];
+        assert_eq!(t.name, "audit_events");
+        assert_eq!(t.columns.len(), 6);
+        assert_eq!(t.primary_key, vec!["tenant_id", "seq"]);
+        assert_eq!(
+            t.unique_constraints,
+            vec![
+                vec!["event_key".to_string()],
+                vec!["tenant_id".to_string(), "event_key".to_string()],
+            ]
+        );
+        let note = t.columns.iter().find(|c| c.name == "note").unwrap();
+        assert!(note.nullable);
+        assert!(note.has_default);
+
+        let created = t.columns.iter().find(|c| c.name == "created_at").unwrap();
+        assert_eq!(created.sql_type.category, SqlTypeCategory::Date);
+        assert!(created.has_default);
+        assert!(!created.nullable);
+
+        let summary = t.columns.iter().find(|c| c.name == "summary").unwrap();
+        assert!(summary.has_default);
     }
 }

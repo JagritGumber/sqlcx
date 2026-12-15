@@ -6,50 +6,37 @@ use regex::Regex;
 use crate::error::Result;
 use crate::ir::{ColumnDef, EnumDef, QueryDef, SqlType, SqlTypeCategory, TableDef};
 use crate::parser::cte::resolve_cte_context;
+use crate::parser::ddl::{
+    TableConstraint, extract_create_table_blocks, parse_column_flags, parse_table_constraint,
+    push_unique_constraint, push_unique_pk, read_sql_ident, split_table_body_items,
+};
 use crate::parser::joins::{parse_join_clauses, resolve_select_columns};
 use crate::parser::{
     DatabaseParser, InferredParamCol, apply_column_annotations, build_params,
     extract_insert_cols_and_values, find_from_table_in_sql, mask_sql_string_literals,
     merge_inferred_params, resolve_inferred_param_types, resolve_returning_columns_in_sql,
-    split_column_defs, split_query_blocks,
+    split_query_blocks,
 };
 
 // ── Static regex patterns ────────────────────────────────────────────────────
 
 static ENUM_DEF_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)CREATE\s+TYPE\s+(\w+)\s+AS\s+ENUM\s*\(\s*((?:'[^']*'(?:\s*,\s*'[^']*')*)?)\s*\)",
+        r#"(?i)CREATE\s+TYPE\s+(?:(?:"[^"]+"|\w+)\.)?(?:"([^"]+)"|(\w+))\s+AS\s+ENUM\s*\(\s*((?:'[^']*'(?:\s*,\s*'[^']*')*)?)\s*\)"#,
     )
     .unwrap()
 });
 
 static ENUM_VAL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"'([^']*)'").unwrap());
 
-static CONSTRAINT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(PRIMARY\s+KEY|CONSTRAINT|UNIQUE|CHECK|FOREIGN\s+KEY)").unwrap()
-});
-
-static COL_NAME_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\w+)\s+").unwrap());
-
-static COL_TYPE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\w+)(?:\s*\([^)]*\))?(\[\])?").unwrap());
-
-static NOT_NULL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bNOT\s+NULL\b").unwrap());
-
-static DEFAULT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bDEFAULT\b").unwrap());
-
-static PK_INLINE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bPRIMARY\s+KEY\b").unwrap());
-
-static UNIQUE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bUNIQUE\b").unwrap());
-
-static TABLE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?is)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)\s*\(([\s\S]*?)\)\s*;")
+static MULTI_WORD_TZ_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(timestamp|time)(?:\s*\([^)]*\))?\s+(with(?:out)?)\s+time\s+zone(\[\])?")
         .unwrap()
 });
 
-static TABLE_PK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^PRIMARY\s+KEY\s*\(\s*([\w\s,]+)\s*\)").unwrap());
+static COL_TYPE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)^(?:(?:"[^"]+"|\w+)\.)?(?:"([^"]+)"|(\w+))(?:\s*\([^)]*\))?(\[\])?"#).unwrap()
+});
 
 static PARAM_INDEX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$(\d+)").unwrap());
 
@@ -77,7 +64,9 @@ fn type_category(normalized: &str) -> Option<SqlTypeCategory> {
         | "time"
         | "timetz"
         | "timestamp without time zone"
-        | "timestamp with time zone" => Some(SqlTypeCategory::Date),
+        | "timestamp with time zone"
+        | "time without time zone"
+        | "time with time zone" => Some(SqlTypeCategory::Date),
         "json" | "jsonb" => Some(SqlTypeCategory::Json),
         "uuid" => Some(SqlTypeCategory::Uuid),
         "bytea" => Some(SqlTypeCategory::Binary),
@@ -149,8 +138,12 @@ fn resolve_sql_type(raw: &str, enum_names: &HashSet<String>) -> SqlType {
 fn parse_enum_defs(sql: &str) -> Vec<EnumDef> {
     let mut enums = Vec::new();
     for cap in ENUM_DEF_RE.captures_iter(sql) {
-        let name = cap[1].to_lowercase();
-        let values_raw = &cap[2];
+        let name = cap
+            .get(1)
+            .or_else(|| cap.get(2))
+            .map(|m| m.as_str().to_lowercase())
+            .unwrap_or_default();
+        let values_raw = &cap[3];
         let values: Vec<String> = ENUM_VAL_RE
             .captures_iter(values_raw)
             .map(|v| v[1].to_string())
@@ -160,14 +153,9 @@ fn parse_enum_defs(sql: &str) -> Vec<EnumDef> {
     enums
 }
 
-// ── Schema parsing (regex-based, matching TS) ────────────────────────────────
+// ── Schema parsing ───────────────────────────────────────────────────────────
 
-const MULTI_WORD_TYPES: &[&str] = &[
-    "character varying",
-    "double precision",
-    "timestamp without time zone",
-    "timestamp with time zone",
-];
+const MULTI_WORD_TYPES: &[&str] = &["character varying", "double precision"];
 
 struct ParsedColumn {
     col: ColumnDef,
@@ -177,52 +165,60 @@ struct ParsedColumn {
 
 fn parse_column_line(line: &str, enum_names: &HashSet<String>) -> Option<ParsedColumn> {
     let line = line.trim();
-    if line.is_empty() {
+    if line.is_empty() || parse_table_constraint(line).is_some() {
         return None;
     }
 
-    // Skip constraint lines
-    if CONSTRAINT_RE.is_match(line) {
+    let (raw_col_name, after_ident) = read_sql_ident(line, 0)?;
+    let col_name = raw_col_name.to_lowercase();
+    let after_name = line[after_ident..].trim_start();
+    if after_name.is_empty() {
         return None;
     }
 
-    // Extract column name (first word)
-    let name_cap = COL_NAME_RE.captures(line)?;
-    let col_name = name_cap[1].to_lowercase();
-    let after_name = &line[name_cap[0].len()..];
-
-    // Determine the type - check multi-word types first, tracking matched byte length safely.
+    // Determine the type: check multi-word types first, tracking matched byte length safely.
     let mut raw_type: Option<String> = None;
     let mut matched_len = 0usize;
-    for mwt in MULTI_WORD_TYPES {
-        if after_name.len() >= mwt.len()
-            && after_name.is_char_boundary(mwt.len())
-            && after_name[..mwt.len()].eq_ignore_ascii_case(mwt)
-        {
-            let mut end = mwt.len();
-            // Optional length/precision e.g. CHARACTER VARYING(255)
-            let tail = &after_name[end..];
-            if let Some(paren_start) = tail.find('(')
-                && tail[..paren_start].chars().all(|c| c.is_ascii_whitespace())
-                && let Some(paren_end) = tail[paren_start..].find(')')
+
+    if let Some(cap) = MULTI_WORD_TZ_RE.captures(after_name) {
+        let base = cap[1].to_lowercase();
+        let tz = cap[2].to_lowercase();
+        let arr = if cap.get(3).is_some() { "[]" } else { "" };
+        raw_type = Some(format!("{base} {tz} time zone{arr}"));
+        matched_len = cap[0].len();
+    }
+
+    if raw_type.is_none() {
+        for mwt in MULTI_WORD_TYPES {
+            if after_name.len() >= mwt.len()
+                && after_name.is_char_boundary(mwt.len())
+                && after_name[..mwt.len()].eq_ignore_ascii_case(mwt)
             {
-                end += paren_start + paren_end + 1;
+                let mut end = mwt.len();
+                let tail = &after_name[end..];
+                if let Some(paren_start) = tail.find('(')
+                    && tail[..paren_start].chars().all(|c| c.is_ascii_whitespace())
+                    && let Some(paren_end) = tail[paren_start..].find(')')
+                {
+                    end += paren_start + paren_end + 1;
+                }
+                if after_name[end..].starts_with("[]") {
+                    end += 2;
+                    raw_type = Some(format!("{mwt}[]"));
+                } else {
+                    raw_type = Some((*mwt).to_string());
+                }
+                matched_len = end;
+                break;
             }
-            if after_name[end..].starts_with("[]") {
-                end += 2;
-                raw_type = Some(format!("{mwt}[]"));
-            } else {
-                raw_type = Some((*mwt).to_string());
-            }
-            matched_len = end;
-            break;
         }
     }
+
     if raw_type.is_none()
         && let Some(cap) = COL_TYPE_RE.captures(after_name)
     {
-        let base = &cap[1];
-        let is_array = cap.get(2).is_some();
+        let base = cap.get(1).or_else(|| cap.get(2)).unwrap().as_str();
+        let is_array = cap.get(3).is_some();
         raw_type = Some(if is_array {
             format!("{base}[]")
         } else {
@@ -233,13 +229,8 @@ fn parse_column_line(line: &str, enum_names: &HashSet<String>) -> Option<ParsedC
     let raw_type = raw_type.unwrap_or_else(|| "unknown".to_string());
 
     let rest = &after_name[matched_len..];
-
-    let is_not_null = NOT_NULL_RE.is_match(rest);
-    let has_default_kw = DEFAULT_RE.is_match(rest);
+    let flags = parse_column_flags(rest);
     let is_serial_type = is_serial(&raw_type.to_lowercase());
-    let is_pk = PK_INLINE_RE.is_match(rest);
-    let is_unique = UNIQUE_RE.is_match(rest);
-
     let sql_type = resolve_sql_type(&raw_type, enum_names);
 
     Some(ParsedColumn {
@@ -248,90 +239,51 @@ fn parse_column_line(line: &str, enum_names: &HashSet<String>) -> Option<ParsedC
             alias: None,
             source_table: None,
             sql_type,
-            nullable: !is_not_null,
-            has_default: has_default_kw || is_serial_type,
+            nullable: !flags.is_not_null,
+            has_default: flags.has_default || is_serial_type || flags.is_generated,
         },
-        is_pk,
-        is_unique,
+        is_pk: flags.is_pk,
+        is_unique: flags.is_unique,
     })
 }
 
 fn parse_schema_tables(sql: &str, enum_names: &HashSet<String>) -> Vec<TableDef> {
     let mut tables = Vec::new();
 
-    for cap in TABLE_RE.captures_iter(sql) {
-        let table_name = cap[1].to_lowercase();
-        let body = &cap[2];
-
+    for block in extract_create_table_blocks(sql) {
         let mut columns = Vec::new();
         let mut primary_key: Vec<String> = Vec::new();
         let mut unique_constraints: Vec<Vec<String>> = Vec::new();
 
-        // Split body into lines, track comments for annotations
-        let raw_lines: Vec<&str> = body.lines().collect();
-        let mut pending_comment = String::new();
-        let mut non_comment_buf = String::new();
-        let mut comment_map: HashMap<usize, String> = HashMap::new();
-
-        for raw_line in &raw_lines {
-            let trimmed = raw_line.trim();
-            if trimmed.starts_with("--") {
-                if !pending_comment.is_empty() {
-                    pending_comment.push('\n');
+        for item in split_table_body_items(&block.body) {
+            match parse_table_constraint(&item.text) {
+                Some(TableConstraint::PrimaryKey(cols)) => {
+                    for col in cols {
+                        push_unique_pk(&mut primary_key, col);
+                    }
+                    continue;
                 }
-                pending_comment.push_str(trimmed);
-            } else {
-                let before = split_column_defs(&non_comment_buf)
-                    .iter()
-                    .filter(|d| !d.is_empty())
-                    .count();
-                if !non_comment_buf.is_empty() {
-                    non_comment_buf.push('\n');
+                Some(TableConstraint::Unique(cols)) => {
+                    push_unique_constraint(&mut unique_constraints, cols);
+                    continue;
                 }
-                non_comment_buf.push_str(raw_line);
-                let after = split_column_defs(&non_comment_buf)
-                    .iter()
-                    .filter(|d| !d.is_empty())
-                    .count();
-
-                if after > before && !pending_comment.is_empty() {
-                    comment_map.insert(before, pending_comment.clone());
-                    pending_comment.clear();
-                } else if after == before {
-                    // Still accumulating same def
-                } else {
-                    pending_comment.clear();
-                }
-            }
-        }
-
-        let lines = split_column_defs(&non_comment_buf);
-
-        for (i, line) in lines.iter().enumerate() {
-            let trimmed = line.trim();
-
-            // Table-level PRIMARY KEY constraint
-            if let Some(pk_cap) = TABLE_PK_RE.captures(trimmed) {
-                for col in pk_cap[1].split(',') {
-                    primary_key.push(col.trim().to_lowercase());
-                }
-                continue;
+                Some(TableConstraint::Other) => continue,
+                None => {}
             }
 
-            let Some(mut parsed) = parse_column_line(trimmed, enum_names) else {
+            let Some(mut parsed) = parse_column_line(&item.text, enum_names) else {
                 continue;
             };
 
-            // Apply annotations from comment above this column
-            if let Some(comment) = comment_map.get(&i) {
-                apply_column_annotations(&mut parsed.col, comment, trimmed);
+            if !item.leading_comments.is_empty() {
+                apply_column_annotations(&mut parsed.col, &item.leading_comments, &item.text);
             }
 
             if parsed.is_pk {
-                primary_key.push(parsed.col.name.clone());
+                push_unique_pk(&mut primary_key, parsed.col.name.clone());
             }
             if parsed.is_unique {
-                unique_constraints.push(vec![parsed.col.name.clone()]);
+                push_unique_constraint(&mut unique_constraints, vec![parsed.col.name.clone()]);
             }
             columns.push(parsed.col);
         }
@@ -347,7 +299,7 @@ fn parse_schema_tables(sql: &str, enum_names: &HashSet<String>) -> Vec<TableDef>
         }
 
         tables.push(TableDef {
-            name: table_name,
+            name: block.name,
             columns,
             primary_key,
             unique_constraints,
@@ -1041,5 +993,59 @@ SELECT uid, uname FROM inserted;
         assert_eq!(q.returns[0].sql_type.category, SqlTypeCategory::Number);
         assert_eq!(q.returns[1].name, "uname");
         assert_eq!(q.returns[1].sql_type.category, SqlTypeCategory::String);
+    }
+
+    #[test]
+    fn parses_complex_ddl_constraints_quoted_idents_and_defaults() {
+        let parser = PostgresParser::new();
+        let schema = r#"
+CREATE TYPE public."order_state" AS ENUM ('pending', 'paid', 'void');
+
+CREATE TABLE IF NOT EXISTS public."order_items" (
+  "tenant_id" UUID NOT NULL DEFAULT gen_random_uuid(),
+  "order_id" BIGINT GENERATED BY DEFAULT AS IDENTITY,
+  "sku" TEXT NOT NULL UNIQUE CHECK (length(trim("sku")) > 0),
+  "note" TEXT DEFAULT 'a, b (NOT NULL)' CHECK ("note" IS NOT NULL OR "sku" <> ''),
+  "state" "order_state" NOT NULL DEFAULT 'pending',
+  "created_at" TIMESTAMP(6) WITH TIME ZONE NOT NULL DEFAULT (NOW() AT TIME ZONE 'UTC'),
+  "meta" JSONB DEFAULT '{}'::jsonb,
+  CONSTRAINT "pk_order_items" PRIMARY KEY ("tenant_id", "order_id"),
+  CONSTRAINT "uq_tenant_sku" UNIQUE ("tenant_id", "sku"),
+  CONSTRAINT "chk_state" CHECK ("state" <> 'void' OR "note" IS NOT NULL)
+);
+"#;
+        let (tables, enums) = parser.parse_schema(schema).unwrap();
+        assert_eq!(enums.len(), 1);
+        assert_eq!(enums[0].name, "order_state");
+
+        assert_eq!(tables.len(), 1);
+        let t = &tables[0];
+        assert_eq!(t.name, "order_items");
+        assert_eq!(t.primary_key, vec!["tenant_id", "order_id"]);
+        assert_eq!(
+            t.unique_constraints,
+            vec![
+                vec!["sku".to_string()],
+                vec!["tenant_id".to_string(), "sku".to_string()],
+            ]
+        );
+        assert_eq!(t.columns.len(), 7);
+
+        let order_id = t.columns.iter().find(|c| c.name == "order_id").unwrap();
+        assert!(!order_id.nullable); // composite PK makes it NOT NULL
+        assert!(order_id.has_default); // GENERATED BY DEFAULT AS IDENTITY
+
+        let note = t.columns.iter().find(|c| c.name == "note").unwrap();
+        assert!(note.nullable); // CHECK (... IS NOT NULL) and DEFAULT '... NOT NULL ...' must not mark NOT NULL
+        assert!(note.has_default);
+
+        let state = t.columns.iter().find(|c| c.name == "state").unwrap();
+        assert_eq!(state.sql_type.category, SqlTypeCategory::Enum);
+        assert_eq!(state.sql_type.enum_name.as_deref(), Some("order_state"));
+
+        let created = t.columns.iter().find(|c| c.name == "created_at").unwrap();
+        assert_eq!(created.sql_type.category, SqlTypeCategory::Date);
+        assert!(created.has_default);
+        assert!(!created.nullable);
     }
 }

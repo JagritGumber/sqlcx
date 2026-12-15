@@ -8,4 +8,5 @@ pub mod ir;
 pub mod migrate;
 pub mod param_naming;
 pub mod parser;
+pub mod schema_diff;
 pub mod utils;

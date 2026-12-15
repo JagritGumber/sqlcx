@@ -1,28 +1,44 @@
-// Codegen pipeline: load config, parse SQL, run generators, write output.
-//
-// Note: this module exceeds 100 lines because it represents a single
-// cohesive concern (the end-to-end pipeline). Splitting it now would
-// scatter related functions for no payoff. Revisit if it grows past
-// ~300 LOC or accumulates unrelated responsibilities.
+// Codegen pipeline: load config, validate SQL/IR/targets, run generators, write output.
 
 use serde::{Deserialize, Serialize};
 use sqlcx_core::{
     cache::{SqlFile, compute_hash, read_cache, write_cache},
     config::{SqlcxConfig, TargetConfig, load_config},
     error::SqlcxError,
-    generator::GeneratedFile,
-    generator::resolve_language,
+    generator::{GeneratedFile, resolve_language},
     ir::SqlcxIR,
     parser::resolve_parser,
+    utils::pascal_case,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipelineMode {
+    /// Parse, validate, update cache, and write generated files to disk.
+    Generate,
+    /// Parse, validate, run codegen in memory, and report planned outputs without writing anything.
+    DryRun,
+    /// Parse, validate config/SQL/IR/targets without writing cache or generated files.
+    Check,
+}
+
 pub fn run_pipeline(write_output: bool) -> sqlcx_core::error::Result<()> {
+    let mode = if write_output {
+        PipelineMode::Generate
+    } else {
+        PipelineMode::Check
+    };
+    run_pipeline_with_mode(mode)
+}
+
+pub fn run_pipeline_with_mode(mode: PipelineMode) -> sqlcx_core::error::Result<()> {
     let cwd = std::env::current_dir()?;
 
     eprintln!("Loading config from {}", cwd.display());
     let config = load_config(&cwd)?;
+
+    validate_config(&config)?;
 
     let sql_dir = resolve_path(&cwd, &config.sql);
     if !sql_dir.exists() {
@@ -54,6 +70,12 @@ pub fn run_pipeline(write_output: bool) -> sqlcx_core::error::Result<()> {
 
     eprintln!("Scanning SQL files in {}", sql_dir.display());
     let all_sql = collect_sql_files(&sql_dir_canon, &excluded_dirs)?;
+    if all_sql.is_empty() {
+        return Err(SqlcxError::ConfigInvalid(format!(
+            "no .sql files found in {}",
+            sql_dir.display()
+        )));
+    }
 
     let sql_file_structs: Vec<SqlFile> = all_sql
         .iter()
@@ -68,6 +90,9 @@ pub fn run_pipeline(write_output: bool) -> sqlcx_core::error::Result<()> {
     let queries_dir = sql_dir_canon.join("queries");
     let (schema_files, query_files) = partition_sql_files(&queries_dir, &sql_file_structs);
 
+    // Ensure parser is valid before reading cache so invalid parser always errors cleanly.
+    let _ = resolve_parser(&config.parser)?;
+
     let hash = compute_hash(&sql_file_structs, &config.parser);
     let cache_dir = cwd.join(".sqlcx");
 
@@ -77,51 +102,83 @@ pub fn run_pipeline(write_output: bool) -> sqlcx_core::error::Result<()> {
     } else {
         eprintln!("Cache miss: parsing SQL files");
         let ir = build_ir(&config.parser, &schema_files, &query_files)?;
-        write_cache(&cache_dir, &ir, &hash)?;
+        if mode == PipelineMode::Generate {
+            write_cache(&cache_dir, &ir, &hash)?;
+        }
         ir
     };
 
+    validate_ir(&ir)?;
+
     let validated_targets = validate_targets(&config)?;
+    let target_count = validated_targets.len();
 
-    if write_output {
-        let mut outputs_by_dir: BTreeMap<PathBuf, Vec<GeneratedFile>> = BTreeMap::new();
+    let mut outputs_by_dir: BTreeMap<PathBuf, Vec<GeneratedFile>> = BTreeMap::new();
+    let mut total_files = 0usize;
 
-        for (target, merged_target, plugin) in validated_targets {
-            let files = plugin.generate(&ir, &merged_target)?;
-            let out_dir = resolve_path(&cwd, &target.out);
-            let entry = outputs_by_dir.entry(out_dir.clone()).or_default();
-            for file in files {
-                if entry.iter().any(|existing| existing.path == file.path) {
-                    return Err(SqlcxError::ConfigInvalid(format!(
-                        "multiple targets emit the same output file `{}` in `{}`",
-                        file.path,
-                        out_dir.display()
-                    )));
-                }
-                entry.push(file);
+    for (target, merged_target, plugin) in validated_targets {
+        let files = plugin.generate(&ir, &merged_target)?;
+        let out_dir = normalize_path(&resolve_path(&cwd, &target.out));
+        let entry = outputs_by_dir.entry(out_dir.clone()).or_default();
+        for file in files {
+            if entry.iter().any(|existing| existing.path == file.path) {
+                return Err(SqlcxError::ConfigInvalid(format!(
+                    "multiple targets emit the same output file `{}` in `{}`",
+                    file.path,
+                    out_dir.display()
+                )));
             }
+            entry.push(file);
+            total_files += 1;
         }
+    }
 
-        for (out_dir, files) in outputs_by_dir {
-            std::fs::create_dir_all(&out_dir)?;
-            sync_generated_files(&out_dir, &files)?;
-            for file in files {
-                let dest = out_dir.join(&file.path);
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)?;
+    match mode {
+        PipelineMode::Generate => {
+            for (out_dir, files) in outputs_by_dir {
+                std::fs::create_dir_all(&out_dir)?;
+                sync_generated_files(&out_dir, &files)?;
+                for file in files {
+                    let dest = out_dir.join(&file.path);
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    eprintln!("Writing {}", dest.display());
+                    std::fs::write(&dest, &file.content)?;
                 }
-                eprintln!("Writing {}", dest.display());
-                std::fs::write(&dest, &file.content)?;
             }
+            eprintln!("Done.");
         }
-        eprintln!("Done.");
-    } else {
-        eprintln!(
-            "Check passed: {} tables, {} queries, {} enums",
-            ir.tables.len(),
-            ir.queries.len(),
-            ir.enums.len()
-        );
+        PipelineMode::DryRun => {
+            for (out_dir, files) in &outputs_by_dir {
+                for file in files {
+                    let dest = out_dir.join(&file.path);
+                    eprintln!(
+                        "Dry run: would write {} ({} bytes)",
+                        dest.display(),
+                        file.content.len()
+                    );
+                }
+            }
+            eprintln!(
+                "Dry run passed: {} tables, {} queries, {} enums, {} targets, {} files (no files written)",
+                ir.tables.len(),
+                ir.queries.len(),
+                ir.enums.len(),
+                target_count,
+                total_files
+            );
+        }
+        PipelineMode::Check => {
+            eprintln!(
+                "Check passed: {} tables, {} queries, {} enums, {} targets, {} files validated",
+                ir.tables.len(),
+                ir.queries.len(),
+                ir.enums.len(),
+                target_count,
+                total_files
+            );
+        }
     }
 
     Ok(())
@@ -132,6 +189,77 @@ type ValidatedTarget = (
     TargetConfig,
     Box<dyn sqlcx_core::generator::LanguagePlugin>,
 );
+
+fn validate_config(config: &SqlcxConfig) -> sqlcx_core::error::Result<()> {
+    if config.sql.trim().is_empty() {
+        return Err(SqlcxError::ConfigInvalid(
+            "config field `sql` must not be empty".to_string(),
+        ));
+    }
+    if config.targets.is_empty() {
+        return Err(SqlcxError::ConfigInvalid(
+            "no targets configured: add at least one [[targets]] entry".to_string(),
+        ));
+    }
+    for (idx, target) in config.targets.iter().enumerate() {
+        if target.out.trim().is_empty() {
+            return Err(SqlcxError::ConfigInvalid(format!(
+                "target #{idx} ({}) has an empty `out` directory",
+                target.language
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_ir(ir: &SqlcxIR) -> sqlcx_core::error::Result<()> {
+    let mut seen_tables: BTreeSet<String> = BTreeSet::new();
+    for table in &ir.tables {
+        let key = table.name.to_lowercase();
+        if !seen_tables.insert(key) {
+            return Err(SqlcxError::ConfigInvalid(format!(
+                "duplicate table definition `{}` across schema files",
+                table.name
+            )));
+        }
+    }
+
+    let mut seen_enums: BTreeSet<String> = BTreeSet::new();
+    for enum_def in &ir.enums {
+        let key = enum_def.name.to_lowercase();
+        if !seen_enums.insert(key) {
+            return Err(SqlcxError::ConfigInvalid(format!(
+                "duplicate enum definition `{}` across schema files",
+                enum_def.name
+            )));
+        }
+    }
+
+    let mut seen_queries: HashMap<String, (&str, &str)> = HashMap::new();
+    for query in &ir.queries {
+        let normalized = pascal_case(&query.name).to_lowercase();
+        if let Some((prev_name, prev_file)) = seen_queries.get(&normalized) {
+            let msg = if *prev_file == query.source_file {
+                format!(
+                    "duplicate query name `{}` (conflicts with `{}`) in `{}`",
+                    query.name, prev_name, query.source_file
+                )
+            } else {
+                format!(
+                    "duplicate query name `{}` in `{}` conflicts with `{}` in `{}`",
+                    query.name, query.source_file, prev_name, prev_file
+                )
+            };
+            return Err(SqlcxError::ConfigInvalid(msg));
+        }
+        seen_queries.insert(
+            normalized,
+            (query.name.as_str(), query.source_file.as_str()),
+        );
+    }
+
+    Ok(())
+}
 
 fn validate_targets(config: &SqlcxConfig) -> sqlcx_core::error::Result<Vec<ValidatedTarget>> {
     let mut validated = Vec::with_capacity(config.targets.len());
@@ -207,6 +335,31 @@ fn sync_generated_files(
 fn resolve_path(base: &Path, s: &str) -> PathBuf {
     let p = PathBuf::from(s);
     if p.is_absolute() { p } else { base.join(p) }
+}
+
+/// Lexically normalize `.` and `..` components so equivalent paths such as
+/// `./shared` and `shared` compare equal even before directories exist on disk.
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(comp.as_os_str());
+                }
+            }
+            _ => normalized.push(comp.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn has_non_comment_sql(sql: &str) -> bool {
+    sql.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty() && !trimmed.starts_with("--")
+    })
 }
 
 fn collect_sql_files(
@@ -289,6 +442,9 @@ fn build_ir(
         let sql = std::fs::read_to_string(path)?;
         let source = path.to_string_lossy().into_owned();
         let queries = parser.parse_queries(&sql, &all_tables, &all_enums, &source)?;
+        if queries.is_empty() && has_non_comment_sql(&sql) {
+            return Err(SqlcxError::MissingAnnotation { file: source });
+        }
         all_queries.extend(queries);
     }
 
@@ -312,5 +468,17 @@ mod tests {
         assert!(!is_safe_relative_path("/etc/passwd"));
         assert!(!is_safe_relative_path(""));
         assert!(!is_safe_relative_path("."));
+    }
+
+    #[test]
+    fn normalize_path_collapses_curdir_and_parentdir() {
+        assert_eq!(
+            normalize_path(Path::new("/work/./shared")),
+            normalize_path(Path::new("/work/shared"))
+        );
+        assert_eq!(
+            normalize_path(Path::new("/work/a/../shared")),
+            PathBuf::from("/work/shared")
+        );
     }
 }

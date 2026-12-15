@@ -6,4 +6,4 @@
 
 pub mod pipeline;
 
-pub use pipeline::run_pipeline;
+pub use pipeline::{PipelineMode, run_pipeline, run_pipeline_with_mode};

@@ -6,7 +6,7 @@ use schemars::schema_for;
 use sqlcx_core::config::SqlcxConfig;
 #[cfg(feature = "migrate")]
 use sqlcx_core::config::load_config;
-use sqlcx_orm::run_pipeline;
+use sqlcx_orm::{PipelineMode, run_pipeline_with_mode};
 
 #[derive(Parser)]
 #[command(
@@ -22,8 +22,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Parse SQL and generate type-safe code for all targets
-    Generate,
-    /// Validate SQL files and config without generating
+    Generate {
+        /// Validate config, SQL, and generated outputs without writing files
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Validate SQL files, config, queries, and targets without writing files
     Check,
     /// Scaffold a new sqlcx project
     Init,
@@ -47,8 +51,15 @@ fn main() {
 
 fn run(cli: Cli) -> sqlcx_core::error::Result<()> {
     match cli.command {
-        Commands::Generate => run_pipeline(true),
-        Commands::Check => run_pipeline(false),
+        Commands::Generate { dry_run } => {
+            let mode = if dry_run {
+                PipelineMode::DryRun
+            } else {
+                PipelineMode::Generate
+            };
+            run_pipeline_with_mode(mode)
+        }
+        Commands::Check => run_pipeline_with_mode(PipelineMode::Check),
         Commands::Init => run_init(),
         Commands::Schema => run_schema(),
         #[cfg(feature = "migrate")]
@@ -58,7 +69,7 @@ fn run(cli: Cli) -> sqlcx_core::error::Result<()> {
             let should_regen = migrate_cmd::run(&cwd, &config, cmd)?;
             if should_regen {
                 eprintln!("Re-generating typed clients...");
-                run_pipeline(true)?;
+                run_pipeline_with_mode(PipelineMode::Generate)?;
             }
             Ok(())
         }

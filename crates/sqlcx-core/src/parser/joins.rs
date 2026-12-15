@@ -18,7 +18,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::error::{Result, SqlcxError};
-use crate::ir::{ColumnDef, TableDef};
+use crate::ir::{ColumnDef, EnumDef, TableDef};
+use crate::parser::expr::{ExprContext, SqlDialect, infer_select_expression};
 use crate::parser::{
     make_unknown_column, mask_sql_string_literals, split_column_defs, strip_ident_quotes,
 };
@@ -90,6 +91,14 @@ impl<'a> AliasMap<'a> {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    pub fn entries(&self) -> impl Iterator<Item = AliasEntry<'a>> + '_ {
+        self.entries.values().copied()
+    }
+
+    pub fn qualifiers_and_entries(&self) -> impl Iterator<Item = (&str, AliasEntry<'a>)> + '_ {
+        self.entries.iter().map(|(k, v)| (k.as_str(), *v))
+    }
 }
 
 impl<'a> Default for AliasMap<'a> {
@@ -131,10 +140,8 @@ static SUPPORTED_JOIN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:(LEFT|RIGHT|FULL)\s+(?:OUTER\s+)?|INNER\s+)?JOIN\b").unwrap()
 });
 
-// Case-insensitive ` ON ` and ` AS ` separators. Using regex avoids byte-offset
-// panics on non-ASCII strings.
+// Case-insensitive ` ON ` separator.
 static ON_SEP_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s+ON\s+").unwrap());
-static AS_SEP_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s+AS\s+").unwrap());
 
 // Leading `SELECT [DISTINCT | ALL]` matcher.
 static SELECT_HEAD_RE: LazyLock<Regex> =
@@ -239,7 +246,8 @@ pub(crate) fn extract_outer_from_body(masked_sql: &str) -> Option<&str> {
 }
 
 /// Extract the select projection list between `SELECT [DISTINCT|ALL]` and the
-/// outer `FROM` keyword at parenthesis depth 0.
+/// outer `FROM` keyword (or statement end when no outer `FROM` exists, e.g. `SELECT EXISTS (...)`)
+/// at parenthesis depth 0.
 pub(crate) fn extract_select_cols_part(sql: &str) -> Option<&str> {
     let head = SELECT_HEAD_RE.find(sql)?;
     let masked = mask_sql_string_literals(sql);
@@ -250,14 +258,28 @@ pub(crate) fn extract_select_cols_part(sql: &str) -> Option<&str> {
         match bytes[i] {
             b'(' => depth += 1,
             b')' => depth = (depth - 1).max(0),
-            _ if depth == 0 && keyword_at(bytes, i, b"FROM") => {
-                return Some(sql[head.end()..i].trim());
+            b';' if depth == 0 => {
+                let slice = sql[head.end()..i].trim();
+                return (!slice.is_empty()).then_some(slice);
+            }
+            _ if depth == 0
+                && (keyword_at(bytes, i, b"FROM")
+                    || keyword_at(bytes, i, b"WHERE")
+                    || keyword_at(bytes, i, b"UNION")
+                    || keyword_at(bytes, i, b"INTERSECT")
+                    || keyword_at(bytes, i, b"EXCEPT")
+                    || keyword_at(bytes, i, b"ORDER")
+                    || keyword_at(bytes, i, b"LIMIT")) =>
+            {
+                let slice = sql[head.end()..i].trim();
+                return (!slice.is_empty()).then_some(slice);
             }
             _ => {}
         }
     }
 
-    None
+    let slice = sql[head.end()..].trim();
+    (!slice.is_empty()).then_some(slice)
 }
 
 /// Returns true if the query's outer FROM clause contains a JOIN at parenthesis depth 0.
@@ -458,15 +480,49 @@ pub fn resolve_select_columns(
     schema_tables: &[TableDef],
     source_file: &str,
 ) -> Result<Vec<ColumnDef>> {
+    resolve_select_columns_for_dialect(
+        sql,
+        table,
+        schema_tables,
+        &[],
+        SqlDialect::Postgres,
+        source_file,
+    )
+}
+
+/// Resolve a SELECT column list with dialect-aware expression, aggregate, cast, and enum inference.
+pub fn resolve_select_columns_for_dialect(
+    sql: &str,
+    table: Option<&TableDef>,
+    schema_tables: &[TableDef],
+    enums: &[EnumDef],
+    dialect: SqlDialect,
+    source_file: &str,
+) -> Result<Vec<ColumnDef>> {
     let Some(cols_part) = extract_select_cols_part(sql) else {
         return Ok(Vec::new());
     };
 
     if has_outer_join(sql) {
-        return resolve_multi_table_columns(cols_part, sql, schema_tables, source_file);
+        return resolve_multi_table_columns_for_dialect(
+            cols_part,
+            sql,
+            schema_tables,
+            enums,
+            dialect,
+            source_file,
+        );
     }
 
-    resolve_single_table_columns(cols_part, sql, table, schema_tables, source_file)
+    resolve_single_table_columns_for_dialect(
+        cols_part,
+        sql,
+        table,
+        schema_tables,
+        enums,
+        dialect,
+        source_file,
+    )
 }
 
 /// Resolve a SELECT column list against a multi-table JOIN context.
@@ -475,6 +531,24 @@ pub fn resolve_multi_table_columns(
     cols_part: &str,
     sql: &str,
     schema_tables: &[TableDef],
+    source_file: &str,
+) -> Result<Vec<ColumnDef>> {
+    resolve_multi_table_columns_for_dialect(
+        cols_part,
+        sql,
+        schema_tables,
+        &[],
+        SqlDialect::Postgres,
+        source_file,
+    )
+}
+
+pub fn resolve_multi_table_columns_for_dialect(
+    cols_part: &str,
+    sql: &str,
+    schema_tables: &[TableDef],
+    enums: &[EnumDef],
+    dialect: SqlDialect,
     source_file: &str,
 ) -> Result<Vec<ColumnDef>> {
     if cols_part.trim() == "*" {
@@ -488,11 +562,35 @@ pub fn resolve_multi_table_columns(
 
     let alias_map = parse_join_clauses(sql, schema_tables, source_file)?;
     let exprs = split_column_defs(cols_part);
+    let ctx = ExprContext {
+        dialect,
+        table: None,
+        alias_map: Some(&alias_map),
+        enums,
+        source_file,
+        is_multi_table: true,
+    };
 
-    let columns: Vec<ColumnDef> = exprs
-        .iter()
-        .map(|s| resolve_multi_table_select_column(s.trim(), &alias_map, source_file))
-        .collect::<Result<_>>()?;
+    let mut columns = Vec::with_capacity(exprs.len());
+    for s in &exprs {
+        let trimmed = s.trim();
+        let (lhs, alias) = split_as_alias(trimmed);
+        if is_qualified_column_ref(lhs) {
+            columns.push(resolve_multi_table_select_column(
+                trimmed,
+                &alias_map,
+                source_file,
+            )?);
+        } else if let Some(col) = infer_select_expression(lhs, alias, &ctx)? {
+            columns.push(col);
+        } else {
+            columns.push(resolve_multi_table_select_column(
+                trimmed,
+                &alias_map,
+                source_file,
+            )?);
+        }
+    }
 
     reject_unaliased_collisions(&columns, source_file)?;
 
@@ -503,11 +601,32 @@ pub fn resolve_multi_table_columns(
 /// - `SELECT *` and `SELECT u.*` / `SELECT users.*`
 /// - unqualified columns (`id`, `email AS user_email`)
 /// - qualified columns (`u.id`, `users.email AS user_email`, `"u"."id"`, `` `u`.`id` ``, `[u].[id]`)
+/// - aggregate and SQL expressions (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `COALESCE`, `CAST`, `::`, `EXISTS`, `CASE WHEN`)
 pub fn resolve_single_table_columns(
     cols_part: &str,
     sql: &str,
     table: Option<&TableDef>,
     schema_tables: &[TableDef],
+    source_file: &str,
+) -> Result<Vec<ColumnDef>> {
+    resolve_single_table_columns_for_dialect(
+        cols_part,
+        sql,
+        table,
+        schema_tables,
+        &[],
+        SqlDialect::Postgres,
+        source_file,
+    )
+}
+
+pub fn resolve_single_table_columns_for_dialect(
+    cols_part: &str,
+    sql: &str,
+    table: Option<&TableDef>,
+    schema_tables: &[TableDef],
+    enums: &[EnumDef],
+    dialect: SqlDialect,
     source_file: &str,
 ) -> Result<Vec<ColumnDef>> {
     let trimmed = cols_part.trim();
@@ -533,9 +652,14 @@ pub fn resolve_single_table_columns(
         alias_map
     };
 
-    if table.is_none() && !has_qualified {
-        return Ok(Vec::new());
-    }
+    let ctx = ExprContext {
+        dialect,
+        table,
+        alias_map: effective_map.as_ref(),
+        enums,
+        source_file,
+        is_multi_table: false,
+    };
 
     let mut resolved = Vec::new();
     for col_expr in &exprs {
@@ -569,30 +693,21 @@ pub fn resolve_single_table_columns(
             continue;
         }
 
-        let Some(tbl) = table else {
+        if let Some(inferred) = infer_select_expression(lhs, alias, &ctx)? {
+            resolved.push(inferred);
             continue;
-        };
+        }
+
+        if table.is_none() {
+            continue;
+        }
 
         let col_name = strip_ident_quotes(lhs).to_lowercase();
-        let col = tbl
-            .columns
-            .iter()
-            .find(|c| c.name == col_name)
-            .map(|c| {
-                let mut cloned = c.clone();
-                if let Some(a) = alias {
-                    cloned.alias = Some(strip_ident_quotes(a).to_lowercase());
-                }
-                cloned
-            })
-            .unwrap_or_else(|| {
-                let mut unknown = make_unknown_column(&col_name);
-                if let Some(a) = alias {
-                    unknown.alias = Some(strip_ident_quotes(a).to_lowercase());
-                }
-                unknown
-            });
-        resolved.push(col);
+        let mut unknown = make_unknown_column(&col_name);
+        if let Some(a) = alias {
+            unknown.alias = Some(strip_ident_quotes(a).to_lowercase());
+        }
+        resolved.push(unknown);
     }
 
     if has_qualified {
@@ -724,9 +839,35 @@ pub fn resolve_multi_table_select_column(
 }
 
 pub(crate) fn split_as_alias(expr: &str) -> (&str, Option<&str>) {
-    if let Some(m) = AS_SEP_RE.find_iter(expr).last() {
-        let lhs = &expr[..m.start()];
-        let raw_alias = expr[m.end()..].trim();
+    let masked = mask_sql_string_literals(expr);
+    let bytes = masked.as_bytes();
+    let mut depth = 0i32;
+    let mut last_as_pos: Option<usize> = None;
+
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            _ if depth == 0
+                && i > 0
+                && bytes[i - 1].is_ascii_whitespace()
+                && i + 2 < bytes.len()
+                && bytes[i + 2].is_ascii_whitespace()
+                && bytes[i..i + 2].eq_ignore_ascii_case(b"AS") =>
+            {
+                last_as_pos = Some(i);
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if let Some(pos) = last_as_pos {
+        let lhs = &expr[..pos];
+        let raw_alias = expr[pos + 2..].trim();
         let clean_alias = strip_ident_quotes(raw_alias);
         if !clean_alias.is_empty() && clean_alias.chars().all(|c| c.is_alphanumeric() || c == '_') {
             return (lhs.trim(), Some(clean_alias));

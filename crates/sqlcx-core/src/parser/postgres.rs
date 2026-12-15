@@ -5,12 +5,13 @@ use regex::Regex;
 
 use crate::error::Result;
 use crate::ir::{ColumnDef, EnumDef, QueryDef, SqlType, SqlTypeCategory, TableDef};
-use crate::parser::cte::resolve_cte_context;
+use crate::parser::cte::resolve_cte_context_for_dialect;
 use crate::parser::ddl::{
     TableConstraint, extract_create_table_blocks, parse_column_flags, parse_table_constraint,
     push_unique_constraint, push_unique_pk, read_sql_ident, split_table_body_items,
 };
-use crate::parser::joins::{parse_join_clauses, resolve_select_columns};
+use crate::parser::expr::SqlDialect;
+use crate::parser::joins::{parse_join_clauses, resolve_select_columns_for_dialect};
 use crate::parser::{
     DatabaseParser, InferredParamCol, apply_column_annotations, build_params,
     extract_insert_cols_and_values, find_from_table_in_sql, mask_sql_string_literals,
@@ -379,6 +380,7 @@ fn resolve_return_columns(
     sql: &str,
     table: Option<&TableDef>,
     schema_tables: &[TableDef],
+    enums: &[EnumDef],
     source_file: &str,
 ) -> Result<Vec<ColumnDef>> {
     // Check RETURNING clause first
@@ -386,7 +388,14 @@ fn resolve_return_columns(
         return Ok(returning);
     }
 
-    resolve_select_columns(sql, table, schema_tables, source_file)
+    resolve_select_columns_for_dialect(
+        sql,
+        table,
+        schema_tables,
+        enums,
+        SqlDialect::Postgres,
+        source_file,
+    )
 }
 
 // ── Public API ───────────────────────────────────────────────────────────────
@@ -420,12 +429,18 @@ impl DatabaseParser for PostgresParser {
         enums: &[EnumDef],
         source_file: &str,
     ) -> Result<Vec<QueryDef>> {
-        let _ = enums; // available for future use
         let blocks = split_query_blocks(sql);
         let mut queries = Vec::new();
 
         for block in blocks {
-            let cte_res = resolve_cte_context(&block.sql, tables, source_file, true)?;
+            let cte_res = resolve_cte_context_for_dialect(
+                &block.sql,
+                tables,
+                enums,
+                SqlDialect::Postgres,
+                source_file,
+                true,
+            )?;
             let (effective_tables, main_sql): (&[TableDef], &str) = match &cte_res {
                 Some(res) => (&res.effective_tables, &block.sql[res.main_start..]),
                 None => (tables, &block.sql),
@@ -461,7 +476,8 @@ impl DatabaseParser for PostgresParser {
                 param_indices,
                 inferred_cols,
             );
-            let returns = resolve_return_columns(main_sql, table, effective_tables, source_file)?;
+            let returns =
+                resolve_return_columns(main_sql, table, effective_tables, enums, source_file)?;
 
             let clean_sql = block
                 .sql
@@ -1047,5 +1063,122 @@ CREATE TABLE IF NOT EXISTS public."order_items" (
         assert_eq!(created.sql_type.category, SqlTypeCategory::Date);
         assert!(created.has_default);
         assert!(!created.nullable);
+    }
+
+    #[test]
+    fn infers_aggregates_coalesce_cast_exists_and_case_when() {
+        let parser = PostgresParser::new();
+        let schema = r#"
+CREATE TYPE plan_tier AS ENUM ('free', 'pro');
+CREATE TABLE orgs (
+  id SERIAL PRIMARY KEY,
+  slug TEXT NOT NULL,
+  tier plan_tier NOT NULL DEFAULT 'free'
+);
+CREATE TABLE invoices (
+  id SERIAL PRIMARY KEY,
+  org_id INTEGER NOT NULL,
+  amount NUMERIC(10, 2) NOT NULL,
+  note TEXT,
+  issued_at TIMESTAMPTZ NOT NULL
+);
+"#;
+        let (tables, enums) = parser.parse_schema(schema).unwrap();
+        let sql = r#"
+-- name: InvoiceStats :one
+SELECT
+  COUNT(*) AS total_count,
+  SUM(amount) AS raw_sum,
+  COALESCE(SUM(amount), 0) AS safe_sum,
+  AVG(amount) AS avg_amount,
+  MIN(issued_at) AS first_issued,
+  MAX(amount::double precision) AS max_amount,
+  COALESCE(MAX(note), 'none') AS last_note,
+  CAST(COUNT(*) AS INTEGER) AS count_i32,
+  CASE WHEN COUNT(*) > 0 THEN 'active' ELSE 'empty' END AS state_label,
+  CASE WHEN COUNT(*) > 0 THEN MAX(note) END AS optional_note
+FROM invoices
+WHERE org_id = $1;
+
+-- name: HasOrgInvoices :one
+SELECT EXISTS (SELECT 1 FROM invoices WHERE org_id = $1) AS has_invoices;
+
+-- name: OrgInvoiceSummary :many
+SELECT
+  o.id,
+  COALESCE(o.slug, 'unknown') AS org_slug,
+  COUNT(i.id) AS invoice_count,
+  COALESCE(SUM(i.amount), 0) AS total_billed,
+  CAST(o.tier AS TEXT) AS tier_text
+FROM orgs o
+LEFT JOIN invoices i ON i.org_id = o.id
+GROUP BY o.id, o.slug, o.tier;
+"#;
+        let queries = parser.parse_queries(sql, &tables, &enums, "q.sql").unwrap();
+        assert_eq!(queries.len(), 3);
+
+        let stats = &queries[0];
+        assert_eq!(stats.returns.len(), 10);
+        assert_eq!(stats.returns[0].alias.as_deref(), Some("total_count"));
+        assert_eq!(stats.returns[0].sql_type.normalized, "bigint");
+        assert!(!stats.returns[0].nullable);
+
+        assert_eq!(stats.returns[1].alias.as_deref(), Some("raw_sum"));
+        assert_eq!(stats.returns[1].sql_type.normalized, "numeric");
+        assert!(stats.returns[1].nullable);
+
+        assert_eq!(stats.returns[2].alias.as_deref(), Some("safe_sum"));
+        assert_eq!(stats.returns[2].sql_type.category, SqlTypeCategory::Number);
+        assert!(!stats.returns[2].nullable);
+
+        assert_eq!(stats.returns[3].alias.as_deref(), Some("avg_amount"));
+        assert_eq!(stats.returns[3].sql_type.normalized, "double precision");
+        assert!(stats.returns[3].nullable);
+
+        assert_eq!(stats.returns[4].alias.as_deref(), Some("first_issued"));
+        assert_eq!(stats.returns[4].sql_type.category, SqlTypeCategory::Date);
+        assert!(stats.returns[4].nullable);
+
+        assert_eq!(stats.returns[5].alias.as_deref(), Some("max_amount"));
+        assert_eq!(stats.returns[5].sql_type.normalized, "double precision");
+        assert!(stats.returns[5].nullable);
+
+        assert_eq!(stats.returns[6].alias.as_deref(), Some("last_note"));
+        assert_eq!(stats.returns[6].sql_type.category, SqlTypeCategory::String);
+        assert!(!stats.returns[6].nullable);
+
+        assert_eq!(stats.returns[7].alias.as_deref(), Some("count_i32"));
+        assert_eq!(stats.returns[7].sql_type.normalized, "integer");
+        assert!(!stats.returns[7].nullable);
+
+        assert_eq!(stats.returns[8].alias.as_deref(), Some("state_label"));
+        assert_eq!(stats.returns[8].sql_type.category, SqlTypeCategory::String);
+        assert!(!stats.returns[8].nullable);
+
+        assert_eq!(stats.returns[9].alias.as_deref(), Some("optional_note"));
+        assert_eq!(stats.returns[9].sql_type.category, SqlTypeCategory::String);
+        assert!(stats.returns[9].nullable);
+
+        let exists_q = &queries[1];
+        assert_eq!(exists_q.returns.len(), 1);
+        assert_eq!(exists_q.returns[0].alias.as_deref(), Some("has_invoices"));
+        assert_eq!(
+            exists_q.returns[0].sql_type.category,
+            SqlTypeCategory::Boolean
+        );
+        assert!(!exists_q.returns[0].nullable);
+        assert_eq!(exists_q.params.len(), 1);
+        assert_eq!(exists_q.params[0].name, "org_id");
+
+        let summary = &queries[2];
+        assert_eq!(summary.returns.len(), 5);
+        assert!(!summary.returns[1].nullable);
+        assert!(!summary.returns[2].nullable);
+        assert!(!summary.returns[3].nullable);
+        assert_eq!(
+            summary.returns[4].sql_type.category,
+            SqlTypeCategory::String
+        );
+        assert!(!summary.returns[4].nullable);
     }
 }

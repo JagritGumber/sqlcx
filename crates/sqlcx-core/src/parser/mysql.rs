@@ -5,12 +5,13 @@ use regex::Regex;
 
 use crate::error::Result;
 use crate::ir::{ColumnDef, EnumDef, QueryDef, SqlType, SqlTypeCategory, TableDef};
-use crate::parser::cte::resolve_cte_context;
+use crate::parser::cte::resolve_cte_context_for_dialect;
 use crate::parser::ddl::{
     TableConstraint, extract_create_table_blocks, parse_column_flags, parse_table_constraint,
     push_unique_constraint, push_unique_pk, read_sql_ident, split_table_body_items,
 };
-use crate::parser::joins::{parse_join_clauses, resolve_select_columns};
+use crate::parser::expr::SqlDialect;
+use crate::parser::joins::{parse_join_clauses, resolve_select_columns_for_dialect};
 use crate::parser::{
     DatabaseParser, apply_column_annotations, build_params, extract_qmark_positions,
     find_from_table_in_sql, infer_qmark_param_columns_in_span, mask_sql_string_literals,
@@ -239,9 +240,17 @@ fn resolve_return_columns(
     sql: &str,
     table: Option<&TableDef>,
     schema_tables: &[TableDef],
+    enums: &[EnumDef],
     source_file: &str,
 ) -> Result<Vec<ColumnDef>> {
-    resolve_select_columns(sql, table, schema_tables, source_file)
+    resolve_select_columns_for_dialect(
+        sql,
+        table,
+        schema_tables,
+        enums,
+        SqlDialect::MySql,
+        source_file,
+    )
 }
 
 // ── Public API ───────────────────────────────────────────────────────────────
@@ -274,12 +283,18 @@ impl DatabaseParser for MySqlParser {
         enums: &[EnumDef],
         source_file: &str,
     ) -> Result<Vec<QueryDef>> {
-        let _ = enums;
         let blocks = split_query_blocks(sql);
         let mut queries = Vec::new();
 
         for block in blocks {
-            let cte_res = resolve_cte_context(&block.sql, tables, source_file, false)?;
+            let cte_res = resolve_cte_context_for_dialect(
+                &block.sql,
+                tables,
+                enums,
+                SqlDialect::MySql,
+                source_file,
+                false,
+            )?;
             let (effective_tables, main_start): (&[TableDef], usize) = match &cte_res {
                 Some(res) => (&res.effective_tables, res.main_start),
                 None => (tables, 0),
@@ -329,7 +344,8 @@ impl DatabaseParser for MySqlParser {
                 param_indices,
                 inferred_cols,
             );
-            let returns = resolve_return_columns(main_sql, table, effective_tables, source_file)?;
+            let returns =
+                resolve_return_columns(main_sql, table, effective_tables, enums, source_file)?;
 
             let clean_sql = block
                 .sql
@@ -683,5 +699,44 @@ CREATE TABLE IF NOT EXISTS `shop`.`line_items` (
         assert_eq!(created.sql_type.category, SqlTypeCategory::Date);
         assert!(created.has_default);
         assert!(!created.nullable);
+    }
+
+    #[test]
+    fn infers_mysql_aggregates_coalesce_cast_exists_and_case() {
+        let parser = MySqlParser::new();
+        let (tables, enums) = parser.parse_schema(SCHEMA_SQL).unwrap();
+        let sql = r#"
+-- name: UserMetrics :one
+SELECT
+  COUNT(*) AS user_count,
+  COALESCE(MAX(bio), 'none') AS latest_bio,
+  CAST(COUNT(*) AS SIGNED) AS signed_count,
+  AVG(id) AS avg_id,
+  CASE WHEN COUNT(*) > 0 THEN TRUE ELSE FALSE END AS has_users
+FROM users;
+
+-- name: UserExists :one
+SELECT EXISTS (SELECT 1 FROM users WHERE id = ?) AS found;
+"#;
+        let queries = parser.parse_queries(sql, &tables, &enums, "q.sql").unwrap();
+        let m = &queries[0];
+        assert_eq!(m.returns.len(), 5);
+        assert!(!m.returns[0].nullable);
+        assert_eq!(m.returns[0].sql_type.normalized, "bigint");
+        assert!(!m.returns[1].nullable);
+        assert_eq!(m.returns[1].sql_type.category, SqlTypeCategory::String);
+        assert!(!m.returns[2].nullable);
+        assert_eq!(m.returns[2].sql_type.normalized, "bigint");
+        assert!(m.returns[3].nullable);
+        assert_eq!(m.returns[3].sql_type.normalized, "double precision");
+        assert!(!m.returns[4].nullable);
+        assert_eq!(m.returns[4].sql_type.category, SqlTypeCategory::Boolean);
+
+        let ex = &queries[1];
+        assert_eq!(ex.returns.len(), 1);
+        assert_eq!(ex.returns[0].sql_type.category, SqlTypeCategory::Boolean);
+        assert!(!ex.returns[0].nullable);
+        assert_eq!(ex.params.len(), 1);
+        assert_eq!(ex.params[0].name, "id");
     }
 }

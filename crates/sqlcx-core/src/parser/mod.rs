@@ -1,5 +1,6 @@
 pub mod cte;
 pub(crate) mod ddl;
+pub mod expr;
 pub mod joins;
 pub mod mysql;
 pub mod postgres;

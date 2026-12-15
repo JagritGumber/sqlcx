@@ -8,8 +8,9 @@
 //! along with per-CTE spans for scoped parameter inference.
 
 use crate::error::{Result, SqlcxError};
-use crate::ir::{ColumnDef, TableDef};
-use crate::parser::joins::resolve_select_columns;
+use crate::ir::{ColumnDef, EnumDef, TableDef};
+use crate::parser::expr::SqlDialect;
+use crate::parser::joins::resolve_select_columns_for_dialect;
 use crate::parser::{
     find_from_table_in_sql, mask_sql_string_literals, resolve_returning_columns_in_sql,
     split_column_defs, strip_ident_quotes,
@@ -274,9 +275,29 @@ fn upsert_virtual_table(tables: &mut Vec<TableDef>, virtual_table: TableDef) {
 
 /// Resolve all CTEs in a query (if any) into virtual `TableDef`s.
 /// Returns `Ok(None)` if the query has no leading `WITH` clause.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn resolve_cte_context(
     sql: &str,
     schema_tables: &[TableDef],
+    source_file: &str,
+    supports_returning: bool,
+) -> Result<Option<CteResolution>> {
+    resolve_cte_context_for_dialect(
+        sql,
+        schema_tables,
+        &[],
+        SqlDialect::Postgres,
+        source_file,
+        supports_returning,
+    )
+}
+
+/// Resolve all CTEs in a query with dialect-aware expression and enum inference.
+pub(crate) fn resolve_cte_context_for_dialect(
+    sql: &str,
+    schema_tables: &[TableDef],
+    enums: &[EnumDef],
+    dialect: SqlDialect,
     source_file: &str,
     supports_returning: bool,
 ) -> Result<Option<CteResolution>> {
@@ -292,12 +313,15 @@ pub(crate) fn resolve_cte_context(
         let anchor_sql = first_set_branch(body);
 
         // Support nested WITH inside a CTE body if present.
-        let (inner_tables, resolved_anchor_sql) = if let Some(nested) = resolve_cte_context(
-            anchor_sql,
-            &effective_tables,
-            source_file,
-            supports_returning,
-        )? {
+        let (inner_tables, resolved_anchor_sql) = if let Some(nested) =
+            resolve_cte_context_for_dialect(
+                anchor_sql,
+                &effective_tables,
+                enums,
+                dialect,
+                source_file,
+                supports_returning,
+            )? {
             (nested.effective_tables, &anchor_sql[nested.main_start..])
         } else {
             (effective_tables.clone(), anchor_sql)
@@ -311,10 +335,12 @@ pub(crate) fn resolve_cte_context(
         {
             ret_cols
         } else {
-            resolve_select_columns(
+            resolve_select_columns_for_dialect(
                 resolved_anchor_sql,
                 anchor_table,
                 &inner_tables,
+                enums,
+                dialect,
                 source_file,
             )?
         };

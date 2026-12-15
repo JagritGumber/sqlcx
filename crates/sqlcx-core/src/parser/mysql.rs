@@ -5,11 +5,11 @@ use regex::Regex;
 
 use crate::error::Result;
 use crate::ir::{ColumnDef, EnumDef, QueryDef, SqlType, SqlTypeCategory, TableDef};
-use crate::parser::joins::{has_outer_join, parse_join_clauses, resolve_multi_table_columns};
+use crate::parser::joins::{parse_join_clauses, resolve_select_columns};
 use crate::parser::{
     DatabaseParser, InferredParamCol, apply_column_annotations, build_params,
-    ensure_supported_select_expr, extract_insert_cols_and_values, make_unknown_column,
-    mask_sql_string_literals, split_column_defs, split_query_blocks,
+    extract_insert_cols_and_values, mask_sql_string_literals, split_column_defs,
+    split_query_blocks,
 };
 
 // ── Static regex patterns ────────────────────────────────────────────────────
@@ -75,16 +75,9 @@ static WHERE_PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-static FROM_TABLE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(?:FROM|INTO|UPDATE)\s+`?(\w+)`?").unwrap());
-
-static SELECT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*SELECT\b").unwrap());
-
-static SELECT_COLS_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)SELECT\s+([\s\S]+?)\s+FROM\b").unwrap());
-
-static ALIAS_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^`?(\w+)`?\s+as\s+`?(\w+)`?$").unwrap());
+static FROM_TABLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:FROM|INTO|UPDATE)\s+(?:[`"]?\w+[`"]?\.)?[`"]?(\w+)[`"]?"#).unwrap()
+});
 
 // ── Type mapping ─────────────────────────────────────────────────────────────
 
@@ -430,61 +423,7 @@ fn resolve_return_columns(
     schema_tables: &[TableDef],
     source_file: &str,
 ) -> Result<Vec<ColumnDef>> {
-    if !SELECT_RE.is_match(sql) {
-        return Ok(Vec::new());
-    }
-
-    let Some(cap) = SELECT_COLS_RE.captures(sql) else {
-        return Ok(Vec::new());
-    };
-    let cols_part = cap[1].trim();
-
-    // Multi-table JOIN path: route qualified columns through the shared
-    // resolver when the outer FROM contains a JOIN. `has_outer_join` scopes
-    // the check to the outer FROM body so subquery JOINs don't false-trigger.
-    if has_outer_join(sql) {
-        return resolve_multi_table_columns(cols_part, sql, schema_tables, source_file);
-    }
-
-    if cols_part == "*" {
-        return Ok(table.map(|t| t.columns.clone()).unwrap_or_default());
-    }
-
-    let Some(table) = table else {
-        return Ok(Vec::new());
-    };
-
-    let col_names: Vec<&str> = cols_part.split(',').map(|s| s.trim()).collect();
-
-    col_names
-        .iter()
-        .map(|&col_expr| -> Result<ColumnDef> {
-            ensure_supported_select_expr(col_expr, source_file)?;
-            let expr_lower = col_expr.to_lowercase();
-            if let Some(alias_cap) = ALIAS_RE.captures(&expr_lower) {
-                let actual = &alias_cap[1];
-                let alias = alias_cap[2].to_string();
-                Ok(table
-                    .columns
-                    .iter()
-                    .find(|c| c.name == actual)
-                    .map(|c| {
-                        let mut col = c.clone();
-                        col.alias = Some(alias);
-                        col
-                    })
-                    .unwrap_or_else(|| make_unknown_column(actual)))
-            } else {
-                let name = expr_lower.trim_matches('`');
-                Ok(table
-                    .columns
-                    .iter()
-                    .find(|c| c.name == name)
-                    .cloned()
-                    .unwrap_or_else(|| make_unknown_column(name)))
-            }
-        })
-        .collect()
+    resolve_select_columns(sql, table, schema_tables, source_file)
 }
 
 // ── Public API ───────────────────────────────────────────────────────────────
@@ -523,11 +462,7 @@ impl DatabaseParser for MySqlParser {
 
         for block in blocks {
             let table = find_from_table(&block.sql, tables);
-            let alias_map = if has_outer_join(&block.sql) {
-                parse_join_clauses(&block.sql, tables, source_file).ok()
-            } else {
-                None
-            };
+            let alias_map = parse_join_clauses(&block.sql, tables, source_file).ok();
             let param_indices = extract_param_indices(&block.sql);
             let inferred_cols = infer_param_columns(&block.sql);
             let params = build_params(
@@ -728,14 +663,35 @@ mod tests {
     }
 
     #[test]
-    fn left_join_rejected_with_v12_pointer() {
+    fn outer_joins_and_single_table_qualified_selects_resolve() {
         let parser = MySqlParser::new();
         let (tables, enums) = parser.parse_schema(join_schema()).unwrap();
-        let sql = "-- name: WithLeft :many\nSELECT users.id FROM users LEFT JOIN orgs ON users.org_id = orgs.id;";
-        let err = parser
-            .parse_queries(sql, &tables, &enums, "q.sql")
-            .unwrap_err();
-        assert!(err.to_string().contains("v1.1 supports INNER JOIN only"));
+
+        let left_sql = "-- name: WithLeft :many\nSELECT u.id AS user_id, o.slug FROM users u LEFT JOIN orgs o ON u.org_id = o.id;";
+        let left_q = &parser
+            .parse_queries(left_sql, &tables, &enums, "q.sql")
+            .unwrap()[0];
+        assert!(!left_q.returns[0].nullable);
+        assert!(left_q.returns[1].nullable);
+
+        let right_sql = "-- name: WithRight :many\nSELECT u.id AS user_id, o.slug FROM users u RIGHT JOIN orgs o ON u.org_id = o.id;";
+        let right_q = &parser
+            .parse_queries(right_sql, &tables, &enums, "q.sql")
+            .unwrap()[0];
+        assert!(right_q.returns[0].nullable);
+        assert!(!right_q.returns[1].nullable);
+
+        let single_sql = "-- name: SingleQual :one\nSELECT `u`.`id`, `u`.`name` AS user_name FROM `users` `u` WHERE `u`.`id` = ?;";
+        let single_q = &parser
+            .parse_queries(single_sql, &tables, &enums, "q.sql")
+            .unwrap()[0];
+        assert_eq!(single_q.returns.len(), 2);
+        assert_eq!(single_q.returns[0].name, "id");
+        assert_eq!(single_q.returns[1].alias.as_deref(), Some("user_name"));
+        assert_eq!(
+            single_q.params[0].sql_type.category,
+            SqlTypeCategory::Number
+        );
     }
 
     #[test]

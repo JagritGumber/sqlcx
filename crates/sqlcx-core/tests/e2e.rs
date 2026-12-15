@@ -352,16 +352,20 @@ fn invalid_inputs_produce_clear_diagnostics() {
 
     for (sql, expected_substr) in [
         (
-            "-- name: BadLeft :many\nSELECT users.id, orgs.slug FROM users LEFT JOIN orgs ON users.org_id = orgs.id;",
-            "INNER JOIN only",
+            "-- name: BadCross :many\nSELECT users.id, orgs.slug FROM users CROSS JOIN orgs;",
+            "unsupported join flavor",
         ),
         (
-            "-- name: BadCross :many\nSELECT users.id, orgs.slug FROM users CROSS JOIN orgs;",
-            "INNER JOIN only",
+            "-- name: BadNatural :many\nSELECT users.id, orgs.slug FROM users NATURAL JOIN orgs;",
+            "unsupported join flavor",
         ),
         (
             "-- name: BadUsing :many\nSELECT users.id, orgs.slug FROM users JOIN orgs USING (id);",
-            "INNER JOIN only",
+            "unsupported join flavor",
+        ),
+        (
+            "-- name: BadBareOuter :many\nSELECT users.id, orgs.slug FROM users OUTER JOIN orgs ON users.org_id = orgs.id;",
+            "unsupported join flavor",
         ),
         (
             "-- name: BadStar :many\nSELECT * FROM users INNER JOIN orgs ON users.org_id = orgs.id;",
@@ -372,8 +376,8 @@ fn invalid_inputs_produce_clear_diagnostics() {
             "produce the same field name",
         ),
         (
-            "-- name: BadSingleQual :one\nSELECT users.id FROM users WHERE id = $1;",
-            "qualified select expressions are not supported",
+            "-- name: BadSingleQual :one\nSELECT wrong.id FROM users WHERE id = $1;",
+            "unknown table qualifier",
         ),
     ] {
         let err = parser

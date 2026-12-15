@@ -36,18 +36,16 @@ pub fn resolve_parser(name: &str) -> Result<Box<dyn DatabaseParser>> {
     }
 }
 
-pub(crate) fn ensure_supported_select_expr(expr: &str, source_file: &str) -> Result<()> {
-    let trimmed = expr.trim();
-    if trimmed.contains('.') {
-        return Err(crate::error::SqlcxError::ParseError {
-            file: source_file.to_string(),
-            message: format!(
-                "qualified select expressions are not supported yet: `{}`",
-                trimmed
-            ),
-        });
+pub(crate) fn strip_ident_quotes(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"'))
+            || (t.starts_with('`') && t.ends_with('`'))
+            || (t.starts_with('[') && t.ends_with(']')))
+    {
+        return &t[1..t.len() - 1];
     }
-    Ok(())
+    t
 }
 
 // ── Shared regex for split_query_blocks ──────────────────────────────────────
@@ -147,14 +145,48 @@ impl InferredParamCol {
     }
 }
 
-/// Split CREATE TABLE body by commas, respecting nested parens.
+/// Split a comma-separated list (CREATE TABLE body, SELECT list, VALUES list),
+/// respecting nested parentheses, single-quoted strings, and double-quoted identifiers.
 pub(crate) fn split_column_defs(body: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut depth = 0i32;
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
     let mut current = String::new();
+    let mut chars = body.chars().peekable();
 
-    for ch in body.chars() {
+    while let Some(ch) = chars.next() {
+        if in_single_quote {
+            current.push(ch);
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    current.push(chars.next().unwrap());
+                } else {
+                    in_single_quote = false;
+                }
+            }
+            continue;
+        }
+        if in_double_quote {
+            current.push(ch);
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    current.push(chars.next().unwrap());
+                } else {
+                    in_double_quote = false;
+                }
+            }
+            continue;
+        }
         match ch {
+            '\'' => {
+                in_single_quote = true;
+                current.push(ch);
+            }
+            '"' => {
+                in_double_quote = true;
+                current.push(ch);
+            }
             '(' => {
                 depth += 1;
                 current.push(ch);
@@ -279,7 +311,7 @@ pub(crate) fn build_params(
                 let target_table = inf
                     .qualifier
                     .as_deref()
-                    .and_then(|q| alias_map.and_then(|m| m.lookup(q).copied()))
+                    .and_then(|q| alias_map.and_then(|m| m.lookup(q)))
                     .or(table);
                 target_table
                     .and_then(|tbl| tbl.columns.iter().find(|c| c.name == inf.column))

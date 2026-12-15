@@ -1,29 +1,16 @@
-//! Multi-table JOIN support scaffolding.
+//! Single-table and multi-table FROM/JOIN resolution and nullability inference.
 //!
-//! This module introduces two helpers that per-dialect parsers (postgres,
-//! mysql, sqlite) can call when they detect a JOIN in a query:
+//! Supported JOIN forms across Postgres, MySQL, and SQLite:
+//! - `INNER JOIN` / `JOIN`
+//! - `LEFT [OUTER] JOIN` (right-hand table columns become nullable)
+//! - `RIGHT [OUTER] JOIN` (previously joined left-hand table columns become nullable)
+//! - `FULL [OUTER] JOIN` (both previously joined and right-hand table columns become nullable)
 //!
-//! - [`AliasMap`] — a lookup from alias-or-table-name to a `TableDef`
-//!   reference, built by scanning the FROM/JOIN clauses.
-//! - [`parse_join_clauses`] — walks a query's FROM clause, returning the
-//!   alias map. Errors on OUTER/USING/NATURAL joins with a pointer to the
-//!   v1.2 roadmap.
-//! - [`resolve_multi_table_select_column`] — given a qualified select
-//!   expression like `users.id` or `u.name AS username`, look up the
-//!   table and column in the alias map and return a fully-typed
-//!   [`ColumnDef`] with `source_table` populated.
+//! Also supports single-table qualified column selects (e.g. `u.id`, `users.email`,
+//! `u.email AS user_email`, `u.*`) with optional table aliases and quoted identifiers.
 //!
-//! The helpers are **not yet wired into any dialect parser**. The existing
-//! [`ensure_supported_select_expr`](super::ensure_supported_select_expr)
-//! guard still rejects qualified selects in every dialect. A follow-up PR
-//! per dialect (postgres, mysql, sqlite) will flip each to call into
-//! these helpers when JOIN clauses are present.
-//!
-//! Scope for v1.1: INNER JOIN only, qualified columns only, no `SELECT *`
-//! across joins. OUTER JOIN nullability propagation, `USING`, NATURAL
-//! JOIN, lateral joins, and self-joins with aliases are v1.2 work — they
-//! would require `ColumnDef.nullable` to become per-query-context rather
-//! than per-schema.
+//! Unsupported join forms (`CROSS JOIN`, `NATURAL [...] JOIN`, `USING (...)`,
+//! bare `OUTER JOIN`, and `SELECT *` across multi-table joins) return clear parse errors.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -32,13 +19,23 @@ use regex::Regex;
 
 use crate::error::{Result, SqlcxError};
 use crate::ir::{ColumnDef, TableDef};
+use crate::parser::{
+    make_unknown_column, mask_sql_string_literals, split_column_defs, strip_ident_quotes,
+};
 
-/// Maps alias (or bare table name) to the underlying `TableDef`. Both the
-/// alias and the table name are valid qualifiers for a column, so both
-/// are stored when an alias is present.
+/// A table reference registered in an [`AliasMap`], along with whether
+/// outer-join semantics can produce NULL values for all columns from this reference.
+#[derive(Debug, Clone, Copy)]
+pub struct AliasEntry<'a> {
+    pub table: &'a TableDef,
+    pub nullable: bool,
+}
+
+/// Maps alias (or bare table name) to the underlying `TableDef` and its
+/// join-induced nullability.
 #[derive(Debug)]
 pub struct AliasMap<'a> {
-    entries: HashMap<String, &'a TableDef>,
+    entries: HashMap<String, AliasEntry<'a>>,
 }
 
 impl<'a> AliasMap<'a> {
@@ -49,11 +46,41 @@ impl<'a> AliasMap<'a> {
     }
 
     pub fn insert(&mut self, qualifier: &str, table: &'a TableDef) {
-        self.entries.insert(qualifier.to_lowercase(), table);
+        self.insert_with_nullability(qualifier, table, false);
     }
 
-    pub fn lookup(&self, qualifier: &str) -> Option<&&'a TableDef> {
-        self.entries.get(&qualifier.to_lowercase())
+    pub fn insert_with_nullability(
+        &mut self,
+        qualifier: &str,
+        table: &'a TableDef,
+        nullable: bool,
+    ) {
+        self.entries
+            .insert(qualifier.to_lowercase(), AliasEntry { table, nullable });
+    }
+
+    pub fn insert_if_absent(&mut self, qualifier: &str, table: &'a TableDef, nullable: bool) {
+        self.entries
+            .entry(qualifier.to_lowercase())
+            .or_insert(AliasEntry { table, nullable });
+    }
+
+    pub fn mark_all_nullable(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.nullable = true;
+        }
+    }
+
+    pub fn lookup(&self, qualifier: &str) -> Option<&'a TableDef> {
+        self.entries.get(&qualifier.to_lowercase()).map(|e| e.table)
+    }
+
+    pub fn lookup_entry(&self, qualifier: &str) -> Option<AliasEntry<'a>> {
+        self.entries.get(&qualifier.to_lowercase()).copied()
+    }
+
+    pub fn is_nullable(&self, qualifier: &str) -> bool {
+        self.lookup_entry(qualifier).is_some_and(|e| e.nullable)
     }
 
     pub fn len(&self) -> usize {
@@ -71,74 +98,379 @@ impl<'a> Default for AliasMap<'a> {
     }
 }
 
-// Match the tail of a FROM clause up to WHERE/GROUP/ORDER/HAVING/LIMIT or end.
-// The captured group is the raw FROM-clause body (including JOINs).
-static FROM_CLAUSE_RE: LazyLock<Regex> = LazyLock::new(|| {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+}
+
+// Match `[schema.]table [AS] [alias]` with optional quoting (`"`, `` ` ``, `[...]`).
+static TABLE_REF_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?is)\bFROM\s+(.+?)(?:\bWHERE\b|\bGROUP\s+BY\b|\bORDER\s+BY\b|\bHAVING\b|\bLIMIT\b|\bRETURNING\b|;|$)",
+        r#"(?is)^\s*(?:(?:[`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?)\.)?([`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?)(?:\s+(?:AS\s+)?([`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?))?\s*$"#,
     )
     .unwrap()
 });
 
-// Match `<table> [AS] <alias>` segments. Captures: 1=table, 2=alias-or-empty.
-static TABLE_REF_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?is)^\s*([A-Za-z_][A-Za-z0-9_]*)(?:\s+(?:AS\s+)?([A-Za-z_][A-Za-z0-9_]*))?\s*$")
-        .unwrap()
-});
-
-// Match unsupported join flavors so we can reject with a clear message.
-// Handles: LEFT/RIGHT/FULL/NATURAL/CROSS [INNER|OUTER]? JOIN, plain
-// OUTER JOIN, and USING(col) clauses. The optional INNER/OUTER between
-// the modifier and JOIN catches forms like `NATURAL INNER JOIN` and
-// `LEFT OUTER JOIN` that the previous regex missed.
+// Match unsupported join flavors: NATURAL [...] JOIN, CROSS JOIN, USING (...).
 static UNSUPPORTED_JOIN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(LEFT|RIGHT|FULL|NATURAL|CROSS)\s+(?:(?:INNER|OUTER)\s+)?JOIN\b|\bOUTER\s+JOIN\b|\bUSING\s*\(",
+        r"(?i)\bNATURAL\s+(?:(?:LEFT|RIGHT|FULL|INNER)\s+)?(?:OUTER\s+)?JOIN\b|\bCROSS\s+JOIN\b|\bUSING\s*\(",
     )
     .unwrap()
 });
 
-// Case-insensitive ` ON ` and ` AS ` separators. We use regex rather than
-// `to_lowercase().find(...)` because lowercasing can change byte offsets
-// for non-ASCII characters, making subsequent slicing of the original
-// string panic at non-char-boundary positions.
+// Match bare `OUTER JOIN` (validated separately so `LEFT/RIGHT/FULL OUTER JOIN` is allowed).
+static OUTER_JOIN_KW_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bOUTER\s+JOIN\b").unwrap());
+
+// Match supported JOIN keywords. Captures group 1 = optional LEFT|RIGHT|FULL.
+static SUPPORTED_JOIN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:(LEFT|RIGHT|FULL)\s+(?:OUTER\s+)?|INNER\s+)?JOIN\b").unwrap()
+});
+
+// Case-insensitive ` ON ` and ` AS ` separators. Using regex avoids byte-offset
+// panics on non-ASCII strings.
 static ON_SEP_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s+ON\s+").unwrap());
 static AS_SEP_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s+AS\s+").unwrap());
 
-// Cheap predicate: matches the JOIN keyword anywhere in a string.
-// Kept private — callers should use [`has_outer_join`] instead, which
-// scopes the match to the outer FROM body so subquery JOINs don't
-// false-positive.
-static JOIN_DETECT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bJOIN\b").unwrap());
-static INNER_JOIN_SPLIT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\s+(?:INNER\s+)?JOIN\s+").unwrap());
+// Leading `SELECT [DISTINCT | ALL]` matcher.
+static SELECT_HEAD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^\s*SELECT\s+(?:(?:DISTINCT|ALL)\s+)?").unwrap());
 
-/// Returns true if the query's *outer* FROM clause contains a JOIN.
-/// Run this instead of matching `\bJOIN\b` against the full SQL —
-/// matching against the full SQL false-positives on JOINs inside subqueries.
+// Cheap predicate for JOIN keyword detection inside the outer FROM body.
+static JOIN_DETECT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bJOIN\b").unwrap());
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn keyword_at(bytes: &[u8], pos: usize, kw: &[u8]) -> bool {
+    if pos + kw.len() > bytes.len() {
+        return false;
+    }
+    if pos > 0 && is_ident_byte(bytes[pos - 1]) {
+        return false;
+    }
+    if pos + kw.len() < bytes.len() && is_ident_byte(bytes[pos + kw.len()]) {
+        return false;
+    }
+    bytes[pos..pos + kw.len()].eq_ignore_ascii_case(kw)
+}
+
+fn paren_depths(s: &str) -> Vec<i32> {
+    let mut depths = vec![0i32; s.len()];
+    let mut depth = 0i32;
+    for (idx, b) in s.bytes().enumerate() {
+        depths[idx] = depth;
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            _ => {}
+        }
+    }
+    depths
+}
+
+const FROM_TERMINATORS: &[&[u8]] = &[
+    b"WHERE",
+    b"GROUP",
+    b"ORDER",
+    b"HAVING",
+    b"LIMIT",
+    b"OFFSET",
+    b"FETCH",
+    b"FOR",
+    b"UNION",
+    b"INTERSECT",
+    b"EXCEPT",
+    b"RETURNING",
+    b"WINDOW",
+];
+
+/// Find the byte span `(start, end)` of the outer `FROM` body at parenthesis depth 0
+/// on a string-masked SQL statement.
+fn find_outer_from_span(masked_sql: &str) -> Option<(usize, usize)> {
+    let bytes = masked_sql.as_bytes();
+    let mut depth = 0i32;
+    let mut from_body_start = None;
+
+    for i in 0..bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            _ if depth == 0 && keyword_at(bytes, i, b"FROM") => {
+                from_body_start = Some(i + 4);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let start = from_body_start?;
+    let mut end = bytes.len();
+    depth = 0;
+
+    for i in start..bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            b';' if depth == 0 => {
+                end = i;
+                break;
+            }
+            _ if depth == 0 && FROM_TERMINATORS.iter().any(|kw| keyword_at(bytes, i, kw)) => {
+                end = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    Some((start, end))
+}
+
+/// Extract the outer `FROM` clause body (including any JOINs) at parenthesis depth 0.
+pub(crate) fn extract_outer_from_body(masked_sql: &str) -> Option<&str> {
+    let (start, end) = find_outer_from_span(masked_sql)?;
+    Some(masked_sql[start..end].trim())
+}
+
+/// Extract the select projection list between `SELECT [DISTINCT|ALL]` and the
+/// outer `FROM` keyword at parenthesis depth 0.
+pub(crate) fn extract_select_cols_part(sql: &str) -> Option<&str> {
+    let head = SELECT_HEAD_RE.find(sql)?;
+    let masked = mask_sql_string_literals(sql);
+    let bytes = masked.as_bytes();
+    let mut depth = 0i32;
+
+    for i in head.end()..bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            _ if depth == 0 && keyword_at(bytes, i, b"FROM") => {
+                return Some(sql[head.end()..i].trim());
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+/// Returns true if the query's outer FROM clause contains a JOIN at parenthesis depth 0.
+/// Subquery JOINs inside WHERE/SELECT do not trigger this predicate.
 pub fn has_outer_join(sql: &str) -> bool {
-    let Some(caps) = FROM_CLAUSE_RE.captures(sql) else {
+    let masked = mask_sql_string_literals(sql);
+    let Some(from_body) = extract_outer_from_body(&masked) else {
         return false;
     };
-    let from_body = caps.get(1).unwrap().as_str();
-    JOIN_DETECT_RE.is_match(from_body)
+    let depths = paren_depths(from_body);
+    JOIN_DETECT_RE
+        .find_iter(from_body)
+        .any(|m| depths.get(m.start()).copied().unwrap_or(0) == 0)
+}
+
+/// Check if `OUTER JOIN` at byte offset `start` is NOT preceded by `LEFT`, `RIGHT`, or `FULL`.
+fn is_bare_outer_join(from_body: &str, start: usize) -> bool {
+    let prefix = from_body[..start].trim_end();
+    let last_word = prefix
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or("");
+    !last_word.eq_ignore_ascii_case("LEFT")
+        && !last_word.eq_ignore_ascii_case("RIGHT")
+        && !last_word.eq_ignore_ascii_case("FULL")
+}
+
+/// Walk a query's outer FROM clause and return the alias -> (table, nullable) mapping.
+/// Returns an empty map when the query has no FROM clause.
+/// Supports `INNER JOIN`, `JOIN`, `LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN`, and
+/// `FULL [OUTER] JOIN`, propagating nullability left-to-right.
+/// Rejects `CROSS JOIN`, `NATURAL [...] JOIN`, `USING (...)`, and bare `OUTER JOIN`.
+pub fn parse_join_clauses<'a>(
+    sql: &str,
+    schema_tables: &'a [TableDef],
+    source_file: &str,
+) -> Result<AliasMap<'a>> {
+    let mut map = AliasMap::new();
+    let masked = mask_sql_string_literals(sql);
+
+    let Some(from_body) = extract_outer_from_body(&masked) else {
+        return Ok(map);
+    };
+    if from_body.is_empty() {
+        return Ok(map);
+    }
+
+    let depths = paren_depths(from_body);
+
+    for m in UNSUPPORTED_JOIN_RE.find_iter(from_body) {
+        if depths.get(m.start()).copied().unwrap_or(0) == 0 {
+            return Err(SqlcxError::ParseError {
+                file: source_file.to_string(),
+                message: format!(
+                    "unsupported join flavor `{}`: supported joins are INNER JOIN, \
+                     LEFT [OUTER] JOIN, RIGHT [OUTER] JOIN, and FULL [OUTER] JOIN \
+                     (CROSS, NATURAL, and USING joins are not supported)",
+                    m.as_str().trim()
+                ),
+            });
+        }
+    }
+
+    for m in OUTER_JOIN_KW_RE.find_iter(from_body) {
+        if depths.get(m.start()).copied().unwrap_or(0) == 0
+            && is_bare_outer_join(from_body, m.start())
+        {
+            return Err(SqlcxError::ParseError {
+                file: source_file.to_string(),
+                message: format!(
+                    "unsupported join flavor `{}`: specify LEFT OUTER JOIN, RIGHT OUTER JOIN, \
+                     or FULL OUTER JOIN",
+                    m.as_str().trim()
+                ),
+            });
+        }
+    }
+
+    // Collect top-level (depth 0) join keyword matches.
+    let join_matches: Vec<(usize, usize, JoinKind)> = SUPPORTED_JOIN_RE
+        .captures_iter(from_body)
+        .filter_map(|cap| {
+            let m = cap.get(0)?;
+            if depths.get(m.start()).copied().unwrap_or(0) != 0 {
+                return None;
+            }
+            let kind = match cap
+                .get(1)
+                .map(|g| g.as_str().to_ascii_uppercase())
+                .as_deref()
+            {
+                Some("LEFT") => JoinKind::Left,
+                Some("RIGHT") => JoinKind::Right,
+                Some("FULL") => JoinKind::Full,
+                _ => JoinKind::Inner,
+            };
+            Some((m.start(), m.end(), kind))
+        })
+        .collect();
+
+    if join_matches.is_empty() {
+        let ref_part = split_off_on_clause(from_body);
+        insert_table_ref(&mut map, ref_part, schema_tables, source_file, false)?;
+        return Ok(map);
+    }
+
+    // First segment: base table before the first JOIN.
+    let first_segment = &from_body[..join_matches[0].0];
+    let first_ref = split_off_on_clause(first_segment);
+    insert_table_ref(&mut map, first_ref, schema_tables, source_file, false)?;
+
+    // Subsequent joined segments.
+    for (idx, &(_, match_end, kind)) in join_matches.iter().enumerate() {
+        let seg_end = join_matches
+            .get(idx + 1)
+            .map(|m| m.0)
+            .unwrap_or(from_body.len());
+        let segment = &from_body[match_end..seg_end];
+        let ref_part = split_off_on_clause(segment);
+
+        let right_nullable = match kind {
+            JoinKind::Inner => false,
+            JoinKind::Left => true,
+            JoinKind::Right => {
+                map.mark_all_nullable();
+                false
+            }
+            JoinKind::Full => {
+                map.mark_all_nullable();
+                true
+            }
+        };
+
+        insert_table_ref(
+            &mut map,
+            ref_part,
+            schema_tables,
+            source_file,
+            right_nullable,
+        )?;
+    }
+
+    Ok(map)
+}
+
+fn split_off_on_clause(segment: &str) -> &str {
+    let depths = paren_depths(segment);
+    for m in ON_SEP_RE.find_iter(segment) {
+        if depths.get(m.start()).copied().unwrap_or(0) == 0 {
+            return &segment[..m.start()];
+        }
+    }
+    segment
+}
+
+fn insert_table_ref<'a>(
+    map: &mut AliasMap<'a>,
+    ref_part: &str,
+    schema_tables: &'a [TableDef],
+    source_file: &str,
+    nullable: bool,
+) -> Result<()> {
+    let caps = TABLE_REF_RE
+        .captures(ref_part)
+        .ok_or_else(|| SqlcxError::ParseError {
+            file: source_file.to_string(),
+            message: format!("could not parse table reference `{}`", ref_part.trim()),
+        })?;
+
+    let table_name = strip_ident_quotes(caps.get(1).unwrap().as_str());
+    let alias = caps.get(2).map(|m| strip_ident_quotes(m.as_str()));
+
+    let table = schema_tables
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(table_name))
+        .ok_or_else(|| SqlcxError::ParseError {
+            file: source_file.to_string(),
+            message: format!(
+                "table `{}` referenced in FROM/JOIN but not defined in schema",
+                table_name
+            ),
+        })?;
+
+    if let Some(a) = alias {
+        map.insert_with_nullability(a, table, nullable);
+        // Preserve bare table name if not already bound (so self-joins keep distinct alias entries).
+        map.insert_if_absent(table_name, table, nullable);
+    } else {
+        map.insert_with_nullability(table_name, table, nullable);
+    }
+    Ok(())
+}
+
+/// Resolve a SELECT column list against either a single-table or multi-table FROM clause.
+pub fn resolve_select_columns(
+    sql: &str,
+    table: Option<&TableDef>,
+    schema_tables: &[TableDef],
+    source_file: &str,
+) -> Result<Vec<ColumnDef>> {
+    let Some(cols_part) = extract_select_cols_part(sql) else {
+        return Ok(Vec::new());
+    };
+
+    if has_outer_join(sql) {
+        return resolve_multi_table_columns(cols_part, sql, schema_tables, source_file);
+    }
+
+    resolve_single_table_columns(cols_part, sql, table, schema_tables, source_file)
 }
 
 /// Resolve a SELECT column list against a multi-table JOIN context.
-/// Shared across dialect parsers (postgres, mysql, sqlite): they detect
-/// the JOIN via [`has_outer_join`], pull the columns-part out of the
-/// SELECT, and call this function to build the typed `ColumnDef` list.
-///
-/// Rejects `SELECT *` across joins with a v1.2 pointer — listing
-/// qualified columns explicitly is required.
-///
-/// Also rejects unaliased name collisions across joined tables. If two
-/// selected columns share the same effective name (e.g. `users.id` and
-/// `orgs.id`) without an explicit `AS` alias, the generated row type
-/// would have duplicate fields and the underlying driver (sqlx derive,
-/// Go `db` tag, etc) couldn't scan them correctly. Users must write
-/// `SELECT users.id AS user_id, orgs.id AS org_id ...`, matching sqlc's
-/// convention.
+/// Rejects `SELECT *` across joins and unaliased/aliased field name collisions.
 pub fn resolve_multi_table_columns(
     cols_part: &str,
     sql: &str,
@@ -149,15 +481,16 @@ pub fn resolve_multi_table_columns(
         return Err(SqlcxError::ParseError {
             file: source_file.to_string(),
             message:
-                "SELECT * across multi-table JOINs is not supported in v1.1 — list qualified columns explicitly (users.id, orgs.slug). `SELECT *` across joins ships in v1.2."
+                "SELECT * across multi-table JOINs is not supported: list qualified columns explicitly (e.g. users.id, orgs.slug)."
                     .to_string(),
         });
     }
 
     let alias_map = parse_join_clauses(sql, schema_tables, source_file)?;
+    let exprs = split_column_defs(cols_part);
 
-    let columns: Vec<ColumnDef> = cols_part
-        .split(',')
+    let columns: Vec<ColumnDef> = exprs
+        .iter()
         .map(|s| resolve_multi_table_select_column(s.trim(), &alias_map, source_file))
         .collect::<Result<_>>()?;
 
@@ -166,14 +499,135 @@ pub fn resolve_multi_table_columns(
     Ok(columns)
 }
 
-fn reject_unaliased_collisions(columns: &[ColumnDef], source_file: &str) -> Result<()> {
-    use std::collections::HashMap;
+/// Resolve a SELECT column list against a single-table query, supporting:
+/// - `SELECT *` and `SELECT u.*` / `SELECT users.*`
+/// - unqualified columns (`id`, `email AS user_email`)
+/// - qualified columns (`u.id`, `users.email AS user_email`, `"u"."id"`, `` `u`.`id` ``, `[u].[id]`)
+pub fn resolve_single_table_columns(
+    cols_part: &str,
+    sql: &str,
+    table: Option<&TableDef>,
+    schema_tables: &[TableDef],
+    source_file: &str,
+) -> Result<Vec<ColumnDef>> {
+    let trimmed = cols_part.trim();
+    if trimmed == "*" {
+        return Ok(table.map(|t| t.columns.clone()).unwrap_or_default());
+    }
 
+    let alias_map = parse_join_clauses(sql, schema_tables, source_file).ok();
+    let exprs = split_column_defs(trimmed);
+
+    // If any select item is qualified, we need a valid alias map (or return the parse error).
+    let has_qualified = exprs.iter().any(|expr| {
+        let (lhs, _) = split_as_alias(expr);
+        is_qualified_column_ref(lhs) || is_qualified_star(lhs)
+    });
+
+    let effective_map = if has_qualified {
+        Some(match alias_map {
+            Some(m) if !m.is_empty() => m,
+            _ => parse_join_clauses(sql, schema_tables, source_file)?,
+        })
+    } else {
+        alias_map
+    };
+
+    if table.is_none() && !has_qualified {
+        return Ok(Vec::new());
+    }
+
+    let mut resolved = Vec::new();
+    for col_expr in &exprs {
+        let (lhs, alias) = split_as_alias(col_expr);
+
+        if is_qualified_star(lhs) {
+            let (qual, _) = lhs.split_once('.').unwrap();
+            let qual_clean = strip_ident_quotes(qual);
+            let map = effective_map.as_ref().unwrap();
+            let entry = map
+                .lookup_entry(qual_clean)
+                .ok_or_else(|| SqlcxError::ParseError {
+                    file: source_file.to_string(),
+                    message: format!(
+                        "unknown table qualifier `{}` in expression `{}` (not in FROM clause)",
+                        qual_clean,
+                        col_expr.trim()
+                    ),
+                })?;
+            resolved.extend(entry.table.columns.iter().cloned());
+            continue;
+        }
+
+        if is_qualified_column_ref(lhs) {
+            let map = effective_map.as_ref().unwrap();
+            resolved.push(resolve_multi_table_select_column(
+                col_expr,
+                map,
+                source_file,
+            )?);
+            continue;
+        }
+
+        let Some(tbl) = table else {
+            continue;
+        };
+
+        let col_name = strip_ident_quotes(lhs).to_lowercase();
+        let col = tbl
+            .columns
+            .iter()
+            .find(|c| c.name == col_name)
+            .map(|c| {
+                let mut cloned = c.clone();
+                if let Some(a) = alias {
+                    cloned.alias = Some(strip_ident_quotes(a).to_lowercase());
+                }
+                cloned
+            })
+            .unwrap_or_else(|| {
+                let mut unknown = make_unknown_column(&col_name);
+                if let Some(a) = alias {
+                    unknown.alias = Some(strip_ident_quotes(a).to_lowercase());
+                }
+                unknown
+            });
+        resolved.push(col);
+    }
+
+    if has_qualified {
+        reject_unaliased_collisions(&resolved, source_file)?;
+    }
+
+    Ok(resolved)
+}
+
+fn is_valid_ident_part(s: &str) -> bool {
+    let clean = strip_ident_quotes(s);
+    !clean.is_empty() && clean.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+fn is_qualified_column_ref(lhs: &str) -> bool {
+    let trimmed = lhs.trim();
+    if trimmed.contains('(') || trimmed.contains(')') {
+        return false;
+    }
+    let Some((q, c)) = trimmed.split_once('.') else {
+        return false;
+    };
+    !c.contains('.') && is_valid_ident_part(q) && is_valid_ident_part(c)
+}
+
+fn is_qualified_star(lhs: &str) -> bool {
+    let trimmed = lhs.trim();
+    let Some((q, c)) = trimmed.split_once('.') else {
+        return false;
+    };
+    is_valid_ident_part(q) && c.trim() == "*"
+}
+
+fn reject_unaliased_collisions(columns: &[ColumnDef], source_file: &str) -> Result<()> {
     // Value tuple: (actual column name, source table, whether user supplied an alias).
-    // We need the column name separately from the effective field name because
-    // when a collision happens via aliases (e.g. `users.id AS uid` and `orgs.id AS uid`),
-    // the effective name `uid` is NOT a valid column reference — the error message
-    // must fall back to the real column + source table it came from.
     let mut first_seen: HashMap<String, (String, String, bool)> = HashMap::new();
     for col in columns {
         let effective = col.alias.as_deref().unwrap_or(&col.name).to_lowercase();
@@ -184,7 +638,7 @@ fn reject_unaliased_collisions(columns: &[ColumnDef], source_file: &str) -> Resu
 
             let message = if *prev_had_alias || this_had_alias {
                 format!(
-                    "two joined columns produce the same field name `{effective}` — one or \
+                    "two selected columns produce the same field name `{effective}`: one or \
                      both use an explicit AS alias that collides. Choose distinct aliases \
                      so the generated row type has unique fields."
                 )
@@ -213,89 +667,8 @@ fn reject_unaliased_collisions(columns: &[ColumnDef], source_file: &str) -> Resu
     Ok(())
 }
 
-/// Walk a query's FROM clause and return the alias → table mapping.
-/// Returns an empty map (no join detected) when the query has no FROM clause.
-/// Returns an error for OUTER / USING / NATURAL / CROSS joins with a message
-/// pointing to the v1.2 roadmap.
-pub fn parse_join_clauses<'a>(
-    sql: &str,
-    schema_tables: &'a [TableDef],
-    source_file: &str,
-) -> Result<AliasMap<'a>> {
-    let mut map = AliasMap::new();
-
-    let Some(caps) = FROM_CLAUSE_RE.captures(sql) else {
-        return Ok(map);
-    };
-    let from_body = caps.get(1).unwrap().as_str();
-
-    if let Some(bad) = UNSUPPORTED_JOIN_RE.find(from_body) {
-        return Err(SqlcxError::ParseError {
-            file: source_file.to_string(),
-            message: format!(
-                "unsupported join flavor `{}`: v1.1 supports INNER JOIN only. \
-                 OUTER JOIN nullability propagation, USING, NATURAL, and CROSS \
-                 joins are on the v1.2 roadmap.",
-                bad.as_str().trim()
-            ),
-        });
-    }
-
-    let segments: Vec<&str> = INNER_JOIN_SPLIT_RE.split(from_body).collect();
-
-    for segment in segments {
-        // Strip ON conditions: take only the part before `ON` (case-insensitive).
-        let ref_part = split_off_on_clause(segment);
-        insert_table_ref(&mut map, ref_part, schema_tables, source_file)?;
-    }
-
-    Ok(map)
-}
-
-fn split_off_on_clause(segment: &str) -> &str {
-    match ON_SEP_RE.find(segment) {
-        Some(m) => &segment[..m.start()],
-        None => segment,
-    }
-}
-
-fn insert_table_ref<'a>(
-    map: &mut AliasMap<'a>,
-    ref_part: &str,
-    schema_tables: &'a [TableDef],
-    source_file: &str,
-) -> Result<()> {
-    let caps = TABLE_REF_RE
-        .captures(ref_part)
-        .ok_or_else(|| SqlcxError::ParseError {
-            file: source_file.to_string(),
-            message: format!("could not parse table reference `{}`", ref_part.trim()),
-        })?;
-
-    let table_name = caps.get(1).unwrap().as_str();
-    let alias = caps.get(2).map(|m| m.as_str());
-
-    let table = schema_tables
-        .iter()
-        .find(|t| t.name.eq_ignore_ascii_case(table_name))
-        .ok_or_else(|| SqlcxError::ParseError {
-            file: source_file.to_string(),
-            message: format!(
-                "table `{}` referenced in FROM/JOIN but not defined in schema",
-                table_name
-            ),
-        })?;
-
-    map.insert(table_name, table);
-    if let Some(a) = alias {
-        map.insert(a, table);
-    }
-    Ok(())
-}
-
 /// Resolve a qualified select expression (like `users.id` or `u.name AS username`)
-/// against an `AliasMap`. Returns a fully-typed [`ColumnDef`] with
-/// `source_table` populated so codegen can disambiguate colliding names.
+/// against an `AliasMap`. Propagates outer-join nullability and populates `source_table`.
 pub fn resolve_multi_table_select_column(
     expr: &str,
     alias_map: &AliasMap<'_>,
@@ -314,47 +687,49 @@ pub fn resolve_multi_table_select_column(
         ),
     })?;
 
-    let qualifier = qualifier.trim();
-    let col_name = col_name.trim();
+    let qualifier = strip_ident_quotes(qualifier);
+    let col_name = strip_ident_quotes(col_name);
 
-    let table = *alias_map
-        .lookup(qualifier)
+    let entry = alias_map
+        .lookup_entry(qualifier)
         .ok_or_else(|| SqlcxError::ParseError {
             file: source_file.to_string(),
             message: format!(
-                "unknown table qualifier `{}` in expression `{}` — not in FROM/JOIN clause",
+                "unknown table qualifier `{}` in expression `{}` (not in FROM/JOIN clause)",
                 qualifier, trimmed
             ),
         })?;
 
-    let column = table
+    let column = entry
+        .table
         .columns
         .iter()
         .find(|c| c.name.eq_ignore_ascii_case(col_name))
         .ok_or_else(|| SqlcxError::ParseError {
             file: source_file.to_string(),
-            message: format!("column `{}` not found on table `{}`", col_name, table.name),
+            message: format!(
+                "column `{}` not found on table `{}`",
+                col_name, entry.table.name
+            ),
         })?;
 
     Ok(ColumnDef {
         name: column.name.clone(),
-        alias: alias.map(|a| a.to_string()),
-        source_table: Some(table.name.clone()),
+        alias: alias.map(|a| strip_ident_quotes(a).to_string()),
+        source_table: Some(entry.table.name.clone()),
         sql_type: column.sql_type.clone(),
-        nullable: column.nullable,
+        nullable: column.nullable || entry.nullable,
         has_default: column.has_default,
     })
 }
 
-fn split_as_alias(expr: &str) -> (&str, Option<&str>) {
-    // Locate the LAST ` AS ` separator case-insensitively using regex,
-    // which returns byte positions valid on the original (possibly
-    // non-ASCII) string so slicing never panics.
+pub(crate) fn split_as_alias(expr: &str) -> (&str, Option<&str>) {
     if let Some(m) = AS_SEP_RE.find_iter(expr).last() {
         let lhs = &expr[..m.start()];
-        let alias = expr[m.end()..].trim();
-        if !alias.is_empty() && alias.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return (lhs.trim(), Some(alias));
+        let raw_alias = expr[m.end()..].trim();
+        let clean_alias = strip_ident_quotes(raw_alias);
+        if !clean_alias.is_empty() && clean_alias.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return (lhs.trim(), Some(clean_alias));
         }
     }
     (expr.trim(), None)
@@ -384,6 +759,12 @@ mod tests {
         }
     }
 
+    fn nullable_col(name: &str) -> ColumnDef {
+        let mut c = col(name);
+        c.nullable = true;
+        c
+    }
+
     fn table(name: &str, cols: &[&str]) -> TableDef {
         TableDef {
             name: name.to_string(),
@@ -399,6 +780,7 @@ mod tests {
         let map = parse_join_clauses("SELECT id FROM users", &tables, "q.sql").unwrap();
         assert_eq!(map.len(), 1);
         assert!(map.lookup("users").is_some());
+        assert!(!map.is_nullable("users"));
     }
 
     #[test]
@@ -419,22 +801,116 @@ mod tests {
         assert!(map.lookup("o").is_some());
         assert_eq!(map.lookup("u").unwrap().name, "users");
         assert_eq!(map.lookup("o").unwrap().name, "orgs");
+        assert!(!map.is_nullable("u"));
+        assert!(!map.is_nullable("o"));
     }
 
     #[test]
-    fn parse_join_clauses_rejects_left_join() {
-        let tables = vec![table("users", &["id"]), table("orgs", &["id"])];
-        let sql = "SELECT u.id FROM users u LEFT JOIN orgs o ON u.org_id = o.id";
-        let err = parse_join_clauses(sql, &tables, "q.sql").unwrap_err();
-        assert!(err.to_string().contains("v1.1 supports INNER JOIN only"));
+    fn parse_join_clauses_left_join_propagates_nullability() {
+        let tables = vec![table("users", &["id"]), table("orgs", &["id", "slug"])];
+        for join_kw in ["LEFT JOIN", "LEFT OUTER JOIN"] {
+            let sql =
+                format!("SELECT u.id, o.slug FROM users u {join_kw} orgs o ON u.org_id = o.id");
+            let cols = resolve_multi_table_columns("u.id, o.slug", &sql, &tables, "q.sql").unwrap();
+            assert!(!cols[0].nullable, "left side stays non-null for {join_kw}");
+            assert!(
+                cols[1].nullable,
+                "right side becomes nullable for {join_kw}"
+            );
+        }
     }
 
     #[test]
-    fn parse_join_clauses_rejects_using() {
+    fn parse_join_clauses_right_join_propagates_nullability() {
+        let tables = vec![table("users", &["id"]), table("orgs", &["id", "slug"])];
+        for join_kw in ["RIGHT JOIN", "RIGHT OUTER JOIN"] {
+            let sql =
+                format!("SELECT u.id, o.slug FROM users u {join_kw} orgs o ON u.org_id = o.id");
+            let cols = resolve_multi_table_columns("u.id, o.slug", &sql, &tables, "q.sql").unwrap();
+            assert!(cols[0].nullable, "left side becomes nullable for {join_kw}");
+            assert!(!cols[1].nullable, "right side stays non-null for {join_kw}");
+        }
+    }
+
+    #[test]
+    fn parse_join_clauses_full_outer_join_propagates_nullability() {
+        let tables = vec![table("users", &["id"]), table("orgs", &["id", "slug"])];
+        for join_kw in ["FULL JOIN", "FULL OUTER JOIN"] {
+            let sql =
+                format!("SELECT u.id, o.slug FROM users u {join_kw} orgs o ON u.org_id = o.id");
+            let cols = resolve_multi_table_columns("u.id, o.slug", &sql, &tables, "q.sql").unwrap();
+            assert!(cols[0].nullable, "left side becomes nullable for {join_kw}");
+            assert!(
+                cols[1].nullable,
+                "right side becomes nullable for {join_kw}"
+            );
+        }
+    }
+
+    #[test]
+    fn chained_joins_propagate_nullability_left_to_right() {
+        let tables = vec![
+            table("users", &["id", "org_id"]),
+            table("orgs", &["id", "slug", "plan_id"]),
+            table("plans", &["id", "tier"]),
+        ];
+        // INNER then LEFT: users + orgs non-null, plans nullable
+        let sql = "SELECT u.id, o.slug, p.tier FROM users u INNER JOIN orgs o ON u.org_id = o.id LEFT JOIN plans p ON o.plan_id = p.id";
+        let cols =
+            resolve_multi_table_columns("u.id, o.slug, p.tier", sql, &tables, "q.sql").unwrap();
+        assert!(!cols[0].nullable);
+        assert!(!cols[1].nullable);
+        assert!(cols[2].nullable);
+
+        // LEFT then RIGHT: users + orgs become nullable, plans non-null
+        let sql2 = "SELECT u.id, o.slug, p.tier FROM users u LEFT JOIN orgs o ON u.org_id = o.id RIGHT JOIN plans p ON o.plan_id = p.id";
+        let cols2 =
+            resolve_multi_table_columns("u.id, o.slug, p.tier", sql2, &tables, "q.sql").unwrap();
+        assert!(cols2[0].nullable);
+        assert!(cols2[1].nullable);
+        assert!(!cols2[2].nullable);
+    }
+
+    #[test]
+    fn self_join_left_preserves_distinct_alias_nullability() {
+        let tables = vec![table("users", &["id", "name", "manager_id"])];
+        let sql = "SELECT u.name, m.name AS manager_name FROM users u LEFT JOIN users m ON u.manager_id = m.id";
+        let cols =
+            resolve_multi_table_columns("u.name, m.name AS manager_name", sql, &tables, "q.sql")
+                .unwrap();
+        assert!(!cols[0].nullable);
+        assert!(cols[1].nullable);
+        assert_eq!(cols[1].alias.as_deref(), Some("manager_name"));
+    }
+
+    #[test]
+    fn inner_join_preserves_schema_nullable_column() {
+        let mut users = table("users", &["id"]);
+        users.columns.push(nullable_col("bio"));
+        let tables = vec![users, table("orgs", &["id", "slug"])];
+        let sql = "SELECT u.bio, o.slug FROM users u INNER JOIN orgs o ON u.id = o.id";
+        let cols = resolve_multi_table_columns("u.bio, o.slug", sql, &tables, "q.sql").unwrap();
+        assert!(cols[0].nullable);
+        assert!(!cols[1].nullable);
+    }
+
+    #[test]
+    fn parse_join_clauses_rejects_using_cross_natural_and_bare_outer() {
         let tables = vec![table("users", &["id"]), table("orgs", &["id"])];
-        let sql = "SELECT * FROM users JOIN orgs USING (id)";
-        let err = parse_join_clauses(sql, &tables, "q.sql").unwrap_err();
-        assert!(err.to_string().contains("v1.1 supports INNER JOIN only"));
+        for sql in [
+            "SELECT u.id FROM users u JOIN orgs o USING (id)",
+            "SELECT u.id FROM users u CROSS JOIN orgs o",
+            "SELECT u.id FROM users u NATURAL JOIN orgs o",
+            "SELECT u.id FROM users u NATURAL INNER JOIN orgs o",
+            "SELECT u.id FROM users u NATURAL LEFT OUTER JOIN orgs o",
+            "SELECT u.id FROM users u OUTER JOIN orgs o ON u.id = o.id",
+        ] {
+            let err = parse_join_clauses(sql, &tables, "q.sql").unwrap_err();
+            assert!(
+                err.to_string().contains("unsupported join flavor"),
+                "sql={sql}, err={err}"
+            );
+        }
     }
 
     #[test]
@@ -444,6 +920,28 @@ mod tests {
         let err = parse_join_clauses(sql, &tables, "q.sql").unwrap_err();
         assert!(err.to_string().contains("ghost"));
         assert!(err.to_string().contains("not defined in schema"));
+    }
+
+    #[test]
+    fn resolve_single_table_qualified_selects_and_star() {
+        let tables = vec![table("users", &["id", "email"])];
+        let sql = "SELECT u.id, u.email AS user_email FROM users u WHERE u.id = $1";
+        let cols = resolve_select_columns(sql, Some(&tables[0]), &tables, "q.sql").unwrap();
+        assert_eq!(cols.len(), 2);
+        assert_eq!(cols[0].name, "id");
+        assert_eq!(cols[0].source_table.as_deref(), Some("users"));
+        assert_eq!(cols[1].name, "email");
+        assert_eq!(cols[1].alias.as_deref(), Some("user_email"));
+        assert_eq!(cols[1].source_table.as_deref(), Some("users"));
+
+        let star_sql = "SELECT u.* FROM users u";
+        let star_cols =
+            resolve_select_columns(star_sql, Some(&tables[0]), &tables, "q.sql").unwrap();
+        assert_eq!(star_cols.len(), 2);
+
+        let bad_sql = "SELECT ghost.id FROM users u";
+        let err = resolve_select_columns(bad_sql, Some(&tables[0]), &tables, "q.sql").unwrap_err();
+        assert!(err.to_string().contains("unknown table qualifier `ghost`"));
     }
 
     #[test]
@@ -489,10 +987,6 @@ mod tests {
 
     #[test]
     fn split_as_alias_does_not_panic_on_non_ascii() {
-        // Input contains non-ASCII bytes before " AS " — previous
-        // implementation lowercased the string (which changes byte
-        // widths for some scripts) then sliced the original, which
-        // could panic at non-char-boundary. Regex-based version is safe.
         let (lhs, alias) = split_as_alias("u.name_İ AS user_name");
         assert_eq!(lhs, "u.name_İ");
         assert_eq!(alias, Some("user_name"));
@@ -501,7 +995,6 @@ mod tests {
     #[test]
     fn parse_join_clauses_does_not_panic_on_non_ascii_on_clause() {
         let tables = vec![table("users", &["id"]), table("orgs", &["id"])];
-        // The ON condition contains non-ASCII identifiers.
         let sql = "SELECT u.id FROM users u INNER JOIN orgs o ON u.İd = o.id";
         let map = parse_join_clauses(sql, &tables, "q.sql").unwrap();
         assert!(map.lookup("u").is_some());
@@ -509,25 +1002,12 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_join_rejects_natural_inner_join() {
-        let tables = vec![table("users", &["id"]), table("orgs", &["id"])];
-        let sql = "SELECT u.id FROM users u NATURAL INNER JOIN orgs o";
-        let err = parse_join_clauses(sql, &tables, "q.sql").unwrap_err();
-        assert!(err.to_string().contains("v1.1 supports INNER JOIN only"));
-    }
-
-    #[test]
-    fn unsupported_join_rejects_left_outer_join() {
-        let tables = vec![table("users", &["id"]), table("orgs", &["id"])];
-        let sql = "SELECT u.id FROM users u LEFT OUTER JOIN orgs o ON u.id = o.id";
-        let err = parse_join_clauses(sql, &tables, "q.sql").unwrap_err();
-        assert!(err.to_string().contains("v1.1 supports INNER JOIN only"));
-    }
-
-    #[test]
     fn has_outer_join_true_when_from_contains_join() {
         assert!(has_outer_join(
             "SELECT u.id FROM users u INNER JOIN orgs o ON u.org_id = o.id"
+        ));
+        assert!(has_outer_join(
+            "SELECT u.id FROM users u LEFT OUTER JOIN orgs o ON u.org_id = o.id"
         ));
     }
 
@@ -538,8 +1018,6 @@ mod tests {
 
     #[test]
     fn has_outer_join_false_when_join_only_in_subquery() {
-        // The outer FROM has only `users`. The JOIN lives inside a
-        // subquery. has_outer_join must NOT be fooled.
         let sql = "SELECT id FROM users WHERE id IN (SELECT user_id FROM orgs INNER JOIN something ON orgs.id = something.org_id)";
         assert!(!has_outer_join(sql));
     }
@@ -599,9 +1077,6 @@ mod tests {
 
     #[test]
     fn rejects_alias_collision_with_non_column_message() {
-        // When users alias two different columns to the same name, the
-        // error message must NOT reference the alias as if it were a
-        // column (e.g. `users.uid` is nonsensical when uid is an alias).
         let tables = vec![table("users", &["id"]), table("orgs", &["id"])];
         let sql = "SELECT users.id AS uid, orgs.id AS uid FROM users INNER JOIN orgs ON users.id = orgs.id";
         let err =

@@ -11,6 +11,7 @@ fn cli_help() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("generate"));
     assert!(stdout.contains("check"));
+    assert!(stdout.contains("inspect"));
     assert!(stdout.contains("init"));
     assert!(stdout.contains("schema"));
 }
@@ -970,4 +971,241 @@ fn cli_check_rejects_unannotated_query_file_and_duplicate_tables() {
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("duplicate table definition"));
+}
+
+#[test]
+fn cli_inspect_json_outputs_tables_enums_queries_and_targets_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let sql_dir = dir.path().join("sql");
+    std::fs::create_dir_all(sql_dir.join("queries")).unwrap();
+
+    std::fs::write(
+        sql_dir.join("schema.sql"),
+        r#"CREATE TYPE account_tier AS ENUM ('free', 'pro', 'enterprise');
+
+CREATE TABLE orgs (
+  id SERIAL PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  tier account_tier NOT NULL DEFAULT 'free'
+);
+
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  org_id INTEGER NOT NULL REFERENCES orgs(id),
+  name TEXT NOT NULL,
+  bio TEXT
+);
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        sql_dir.join("queries/reports.sql"),
+        r#"-- name: OrgUserStats :many
+SELECT
+  o.id,
+  COALESCE(o.slug, 'none') AS org_slug,
+  COUNT(u.id) AS member_count,
+  CAST(o.tier AS TEXT) AS tier_label
+FROM orgs o
+LEFT JOIN users u ON u.org_id = o.id
+GROUP BY o.id, o.slug, o.tier;
+
+-- name: DirectoryNames :many
+SELECT id, name AS label FROM users WHERE name = $1
+UNION ALL
+SELECT id, slug FROM orgs WHERE slug = $2;
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.path().join("sqlcx.toml"),
+        r#"sql = "./sql"
+parser = "postgres"
+
+[overrides]
+uuid = "string"
+
+[[targets]]
+language = "typescript"
+out = "./src/ts_db"
+schema = "typebox"
+driver = "pg"
+
+[[targets]]
+language = "rust"
+out = "./src/rs_db"
+schema = "serde"
+driver = "sqlx"
+[targets.overrides]
+uuid = "uuid::Uuid"
+"#,
+    )
+    .unwrap();
+
+    let out1 = sqlcx_bin()
+        .args(["inspect", "--json"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(
+        out1.stderr.is_empty(),
+        "inspect --json should keep stderr clean on success, got: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    // Must not write cache or generated directories
+    assert!(!dir.path().join(".sqlcx").exists());
+    assert!(!dir.path().join("src/ts_db").exists());
+    assert!(!dir.path().join("src/rs_db").exists());
+
+    let stdout1 = String::from_utf8(out1.stdout).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&stdout1).unwrap();
+
+    assert_eq!(report["parser"], "postgres");
+    assert_eq!(report["sqlDir"], "./sql");
+    assert_eq!(report["summary"]["tableCount"], 2);
+    assert_eq!(report["summary"]["enumCount"], 1);
+    assert_eq!(report["summary"]["queryCount"], 2);
+    assert_eq!(report["summary"]["targetCount"], 2);
+    assert!(
+        report["summary"]["generatedFileCount"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 5
+    );
+
+    assert_eq!(report["enums"][0]["name"], "account_tier");
+    assert_eq!(report["tables"].as_array().unwrap().len(), 2);
+
+    let queries = report["queries"].as_array().unwrap();
+    assert_eq!(queries.len(), 2);
+    assert_eq!(queries[0]["name"], "OrgUserStats");
+    assert_eq!(queries[0]["command"], "many");
+    assert_eq!(queries[0]["sourceFile"], "sql/queries/reports.sql");
+    assert_eq!(queries[0]["returns"][1]["alias"], "org_slug");
+    assert_eq!(queries[0]["returns"][1]["nullable"], false);
+    assert_eq!(queries[0]["returns"][2]["alias"], "member_count");
+    assert_eq!(queries[0]["returns"][2]["type"]["normalized"], "bigint");
+    assert_eq!(queries[0]["returns"][2]["nullable"], false);
+
+    assert_eq!(queries[1]["name"], "DirectoryNames");
+    assert_eq!(queries[1]["params"].as_array().unwrap().len(), 2);
+    assert_eq!(queries[1]["params"][0]["name"], "name");
+    assert_eq!(queries[1]["params"][1]["name"], "slug");
+
+    let targets = report["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0]["language"], "typescript");
+    assert_eq!(targets[0]["overrides"]["uuid"], "string");
+    assert!(
+        targets[0]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "reports.queries.ts")
+    );
+    assert_eq!(targets[1]["language"], "rust");
+    assert_eq!(targets[1]["overrides"]["uuid"], "uuid::Uuid");
+    assert!(
+        targets[1]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "reports_queries.rs")
+    );
+
+    // Deterministic output across repeated runs
+    let out2 = sqlcx_bin()
+        .args(["inspect", "--json"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    assert_eq!(stdout1, String::from_utf8(out2.stdout).unwrap());
+}
+
+#[test]
+fn cli_inspect_human_outputs_readable_summary_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let sql_dir = dir.path().join("sql");
+    std::fs::create_dir_all(sql_dir.join("queries")).unwrap();
+    std::fs::write(
+        sql_dir.join("schema.sql"),
+        "CREATE TABLE items (id SERIAL PRIMARY KEY, title TEXT NOT NULL);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        sql_dir.join("queries/items.sql"),
+        "-- name: CountItems :one\nSELECT COUNT(*) AS total FROM items;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("sqlcx.toml"),
+        "sql = \"./sql\"\nparser = \"postgres\"\n\n[[targets]]\nlanguage = \"go\"\nout = \"./db\"\nschema = \"structs\"\ndriver = \"pgx\"\n",
+    )
+    .unwrap();
+
+    let out = sqlcx_bin()
+        .arg("inspect")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Parser: postgres"), "stdout: {stdout}");
+    assert!(stdout.contains("Tables:"), "stdout: {stdout}");
+    assert!(stdout.contains("CountItems :one"), "stdout: {stdout}");
+    assert!(stdout.contains("total:bigint"), "stdout: {stdout}");
+    assert!(stdout.contains("Targets:"), "stdout: {stdout}");
+    assert!(!dir.path().join("db").exists());
+    assert!(!dir.path().join(".sqlcx").exists());
+}
+
+#[test]
+fn cli_inspect_json_fails_cleanly_on_query_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let sql_dir = dir.path().join("sql");
+    std::fs::create_dir_all(sql_dir.join("queries")).unwrap();
+    std::fs::write(
+        sql_dir.join("schema.sql"),
+        "CREATE TABLE users (id SERIAL PRIMARY KEY, name TEXT NOT NULL);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        sql_dir.join("queries/broken.sql"),
+        "-- name: BrokenGap :one\nSELECT id FROM users WHERE id = $1 AND name = $3;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("sqlcx.toml"),
+        "sql = \"./sql\"\nparser = \"postgres\"\n\n[[targets]]\nlanguage = \"typescript\"\nout = \"./src/db\"\nschema = \"typebox\"\ndriver = \"pg\"\n",
+    )
+    .unwrap();
+
+    let out = sqlcx_bin()
+        .args(["inspect", "--json"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        out.stdout.is_empty(),
+        "failed inspect --json must not emit partial stdout"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("[parameter_gap]"), "stderr: {stderr}");
+    assert!(stderr.contains("missing $2"), "stderr: {stderr}");
+    assert!(!dir.path().join(".sqlcx").exists());
+    assert!(!dir.path().join("src/db").exists());
 }

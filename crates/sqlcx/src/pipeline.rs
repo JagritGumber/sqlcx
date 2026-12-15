@@ -6,7 +6,7 @@ use sqlcx_core::{
     config::{SqlcxConfig, TargetConfig, load_config},
     error::SqlcxError,
     generator::{GeneratedFile, resolve_language},
-    ir::SqlcxIR,
+    ir::{ColumnDef, EnumDef, ParamDef, QueryCommand, SqlcxIR, TableDef},
     parser::resolve_parser,
     utils::pascal_case,
 };
@@ -32,15 +32,161 @@ pub fn run_pipeline(write_output: bool) -> sqlcx_core::error::Result<()> {
     run_pipeline_with_mode(mode)
 }
 
-pub fn run_pipeline_with_mode(mode: PipelineMode) -> sqlcx_core::error::Result<()> {
-    let cwd = std::env::current_dir()?;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectSummary {
+    pub table_count: usize,
+    pub enum_count: usize,
+    pub query_count: usize,
+    pub target_count: usize,
+    pub generated_file_count: usize,
+}
 
-    eprintln!("Loading config from {}", cwd.display());
-    let config = load_config(&cwd)?;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectQuerySignature {
+    pub name: String,
+    pub command: QueryCommand,
+    pub source_file: String,
+    pub sql: String,
+    pub params: Vec<ParamDef>,
+    pub returns: Vec<ColumnDef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectTargetSummary {
+    pub language: String,
+    pub schema: String,
+    pub driver: String,
+    pub out: String,
+    pub overrides: BTreeMap<String, String>,
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectReport {
+    pub parser: String,
+    pub sql_dir: String,
+    pub summary: InspectSummary,
+    pub tables: Vec<TableDef>,
+    pub enums: Vec<EnumDef>,
+    pub queries: Vec<InspectQuerySignature>,
+    pub targets: Vec<InspectTargetSummary>,
+}
+
+impl InspectReport {
+    pub fn format_human(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "Parser: {} (sql: {})\n",
+            self.parser, self.sql_dir
+        ));
+        out.push_str(&format!(
+            "Summary: {} tables, {} enums, {} queries, {} targets, {} files\n",
+            self.summary.table_count,
+            self.summary.enum_count,
+            self.summary.query_count,
+            self.summary.target_count,
+            self.summary.generated_file_count
+        ));
+
+        if !self.enums.is_empty() {
+            out.push_str("\nEnums:\n");
+            for e in &self.enums {
+                out.push_str(&format!("  - {} ({})\n", e.name, e.values.join(", ")));
+            }
+        }
+
+        if !self.tables.is_empty() {
+            out.push_str("\nTables:\n");
+            for t in &self.tables {
+                let cols: Vec<String> = t
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        let null = if c.nullable { "?" } else { "" };
+                        format!("{}:{}{}", c.name, c.sql_type.normalized, null)
+                    })
+                    .collect();
+                out.push_str(&format!("  - {} ({})\n", t.name, cols.join(", ")));
+            }
+        }
+
+        if !self.queries.is_empty() {
+            out.push_str("\nQueries:\n");
+            for q in &self.queries {
+                let cmd = match q.command {
+                    QueryCommand::One => ":one",
+                    QueryCommand::Many => ":many",
+                    QueryCommand::Exec => ":exec",
+                    QueryCommand::ExecResult => ":execresult",
+                };
+                let params: Vec<String> = q
+                    .params
+                    .iter()
+                    .map(|p| format!("{}:{}", p.name, p.sql_type.normalized))
+                    .collect();
+                let returns: Vec<String> = q
+                    .returns
+                    .iter()
+                    .map(|c| {
+                        let name = c.alias.as_deref().unwrap_or(&c.name);
+                        let null = if c.nullable { "?" } else { "" };
+                        format!("{}:{}{}", name, c.sql_type.normalized, null)
+                    })
+                    .collect();
+                out.push_str(&format!(
+                    "  - {} {} ({}) -> [{}] ({})\n",
+                    q.name,
+                    cmd,
+                    params.join(", "),
+                    returns.join(", "),
+                    q.source_file
+                ));
+            }
+        }
+
+        if !self.targets.is_empty() {
+            out.push_str("\nTargets:\n");
+            for t in &self.targets {
+                out.push_str(&format!(
+                    "  - {} [schema={}, driver={}, out={}] -> {}\n",
+                    t.language,
+                    t.schema,
+                    t.driver,
+                    t.out,
+                    t.files.join(", ")
+                ));
+            }
+        }
+
+        out
+    }
+}
+
+struct LoadedProject {
+    config: SqlcxConfig,
+    ir: SqlcxIR,
+    outputs_by_dir: BTreeMap<PathBuf, Vec<GeneratedFile>>,
+    target_summaries: Vec<InspectTargetSummary>,
+    total_files: usize,
+}
+
+fn load_and_validate_project(
+    cwd: &Path,
+    write_cache_on_miss: bool,
+    verbose: bool,
+) -> sqlcx_core::error::Result<LoadedProject> {
+    if verbose {
+        eprintln!("Loading config from {}", cwd.display());
+    }
+    let config = load_config(cwd)?;
 
     validate_config(&config)?;
 
-    let sql_dir = resolve_path(&cwd, &config.sql);
+    let sql_dir = resolve_path(cwd, &config.sql);
     if !sql_dir.exists() {
         return Err(SqlcxError::ConfigInvalid(format!(
             "SQL directory does not exist: {}",
@@ -62,13 +208,15 @@ pub fn run_pipeline_with_mode(mode: PipelineMode) -> sqlcx_core::error::Result<(
             .push(std::fs::canonicalize(&default_migrations).unwrap_or(default_migrations));
     }
     if let Some(mig) = &config.migrate {
-        let mig_dir = resolve_path(&cwd, &mig.dir);
+        let mig_dir = resolve_path(cwd, &mig.dir);
         if mig_dir.exists() {
             excluded_dirs.push(std::fs::canonicalize(&mig_dir).unwrap_or(mig_dir));
         }
     }
 
-    eprintln!("Scanning SQL files in {}", sql_dir.display());
+    if verbose {
+        eprintln!("Scanning SQL files in {}", sql_dir.display());
+    }
     let all_sql = collect_sql_files(&sql_dir_canon, &excluded_dirs)?;
     if all_sql.is_empty() {
         return Err(SqlcxError::ConfigInvalid(format!(
@@ -97,12 +245,16 @@ pub fn run_pipeline_with_mode(mode: PipelineMode) -> sqlcx_core::error::Result<(
     let cache_dir = cwd.join(".sqlcx");
 
     let ir = if let Some(cached) = read_cache(&cache_dir, &hash)? {
-        eprintln!("Cache hit: using cached IR");
+        if verbose {
+            eprintln!("Cache hit: using cached IR");
+        }
         cached
     } else {
-        eprintln!("Cache miss: parsing SQL files");
+        if verbose {
+            eprintln!("Cache miss: parsing SQL files");
+        }
         let ir = build_ir(&config.parser, &schema_files, &query_files)?;
-        if mode == PipelineMode::Generate {
+        if write_cache_on_miss {
             write_cache(&cache_dir, &ir, &hash)?;
         }
         ir
@@ -111,15 +263,15 @@ pub fn run_pipeline_with_mode(mode: PipelineMode) -> sqlcx_core::error::Result<(
     validate_ir(&ir)?;
 
     let validated_targets = validate_targets(&config)?;
-    let target_count = validated_targets.len();
-
     let mut outputs_by_dir: BTreeMap<PathBuf, Vec<GeneratedFile>> = BTreeMap::new();
+    let mut target_summaries = Vec::with_capacity(validated_targets.len());
     let mut total_files = 0usize;
 
     for (target, merged_target, plugin) in validated_targets {
         let files = plugin.generate(&ir, &merged_target)?;
-        let out_dir = normalize_path(&resolve_path(&cwd, &target.out));
+        let out_dir = normalize_path(&resolve_path(cwd, &target.out));
         let entry = outputs_by_dir.entry(out_dir.clone()).or_default();
+        let mut target_file_paths = Vec::with_capacity(files.len());
         for file in files {
             if entry.iter().any(|existing| existing.path == file.path) {
                 return Err(SqlcxError::ConfigInvalid(format!(
@@ -128,14 +280,84 @@ pub fn run_pipeline_with_mode(mode: PipelineMode) -> sqlcx_core::error::Result<(
                     out_dir.display()
                 )));
             }
+            target_file_paths.push(file.path.clone());
             entry.push(file);
             total_files += 1;
         }
+        target_file_paths.sort();
+        let overrides: BTreeMap<String, String> = merged_target.overrides.into_iter().collect();
+        target_summaries.push(InspectTargetSummary {
+            language: target.language,
+            schema: target.schema,
+            driver: target.driver,
+            out: target.out,
+            overrides,
+            files: target_file_paths,
+        });
     }
+
+    Ok(LoadedProject {
+        config,
+        ir,
+        outputs_by_dir,
+        target_summaries,
+        total_files,
+    })
+}
+
+fn display_relative_path(cwd_canon: &Path, path_str: &str) -> String {
+    let p = Path::new(path_str);
+    let rel = p.strip_prefix(cwd_canon).unwrap_or(p);
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+/// Run offline project inspection (zero disk writes) returning structured metadata
+/// about tables, enums, inferred query signatures, and configured targets.
+pub fn inspect_project(cwd: &Path) -> sqlcx_core::error::Result<InspectReport> {
+    let loaded = load_and_validate_project(cwd, false, false)?;
+    let cwd_canon = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+
+    let queries: Vec<InspectQuerySignature> = loaded
+        .ir
+        .queries
+        .into_iter()
+        .map(|q| InspectQuerySignature {
+            name: q.name,
+            command: q.command,
+            source_file: display_relative_path(&cwd_canon, &q.source_file),
+            sql: q.sql,
+            params: q.params,
+            returns: q.returns,
+        })
+        .collect();
+
+    let summary = InspectSummary {
+        table_count: loaded.ir.tables.len(),
+        enum_count: loaded.ir.enums.len(),
+        query_count: queries.len(),
+        target_count: loaded.target_summaries.len(),
+        generated_file_count: loaded.total_files,
+    };
+
+    Ok(InspectReport {
+        parser: loaded.config.parser,
+        sql_dir: loaded.config.sql,
+        summary,
+        tables: loaded.ir.tables,
+        enums: loaded.ir.enums,
+        queries,
+        targets: loaded.target_summaries,
+    })
+}
+
+pub fn run_pipeline_with_mode(mode: PipelineMode) -> sqlcx_core::error::Result<()> {
+    let cwd = std::env::current_dir()?;
+    let loaded = load_and_validate_project(&cwd, mode == PipelineMode::Generate, true)?;
+    let target_count = loaded.target_summaries.len();
 
     match mode {
         PipelineMode::Generate => {
-            for (out_dir, files) in outputs_by_dir {
+            for (out_dir, files) in loaded.outputs_by_dir {
                 std::fs::create_dir_all(&out_dir)?;
                 sync_generated_files(&out_dir, &files)?;
                 for file in files {
@@ -150,7 +372,7 @@ pub fn run_pipeline_with_mode(mode: PipelineMode) -> sqlcx_core::error::Result<(
             eprintln!("Done.");
         }
         PipelineMode::DryRun => {
-            for (out_dir, files) in &outputs_by_dir {
+            for (out_dir, files) in &loaded.outputs_by_dir {
                 for file in files {
                     let dest = out_dir.join(&file.path);
                     eprintln!(
@@ -162,21 +384,21 @@ pub fn run_pipeline_with_mode(mode: PipelineMode) -> sqlcx_core::error::Result<(
             }
             eprintln!(
                 "Dry run passed: {} tables, {} queries, {} enums, {} targets, {} files (no files written)",
-                ir.tables.len(),
-                ir.queries.len(),
-                ir.enums.len(),
+                loaded.ir.tables.len(),
+                loaded.ir.queries.len(),
+                loaded.ir.enums.len(),
                 target_count,
-                total_files
+                loaded.total_files
             );
         }
         PipelineMode::Check => {
             eprintln!(
                 "Check passed: {} tables, {} queries, {} enums, {} targets, {} files validated",
-                ir.tables.len(),
-                ir.queries.len(),
-                ir.enums.len(),
+                loaded.ir.tables.len(),
+                loaded.ir.queries.len(),
+                loaded.ir.enums.len(),
                 target_count,
-                total_files
+                loaded.total_files
             );
         }
     }

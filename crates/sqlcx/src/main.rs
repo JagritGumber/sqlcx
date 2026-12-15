@@ -6,7 +6,7 @@ use schemars::schema_for;
 use sqlcx_core::config::SqlcxConfig;
 #[cfg(feature = "migrate")]
 use sqlcx_core::config::load_config;
-use sqlcx_orm::{PipelineMode, run_pipeline_with_mode};
+use sqlcx_orm::{PipelineMode, inspect_project, run_pipeline_with_mode};
 
 #[derive(Parser)]
 #[command(
@@ -29,6 +29,12 @@ enum Commands {
     },
     /// Validate SQL files, config, queries, and targets without writing files
     Check,
+    /// Inspect parsed schema tables, enums, inferred query signatures, and targets offline
+    Inspect {
+        /// Output structured JSON to stdout
+        #[arg(long)]
+        json: bool,
+    },
     /// Scaffold a new sqlcx project
     Init,
     /// Emit JSON Schema for config validation
@@ -60,6 +66,16 @@ fn run(cli: Cli) -> sqlcx_core::error::Result<()> {
             run_pipeline_with_mode(mode)
         }
         Commands::Check => run_pipeline_with_mode(PipelineMode::Check),
+        Commands::Inspect { json } => {
+            let cwd = std::env::current_dir()?;
+            let report = inspect_project(&cwd)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.format_human());
+            }
+            Ok(())
+        }
         Commands::Init => run_init(),
         Commands::Schema => run_schema(),
         #[cfg(feature = "migrate")]

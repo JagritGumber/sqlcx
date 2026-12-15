@@ -56,7 +56,7 @@ impl LanguagePlugin for RustPlugin {
         files.push(schema_gen.generate(ir, overrides)?);
 
         // Driver files (client.rs + *_queries.rs)
-        files.extend(driver_gen.generate(ir)?);
+        files.extend(driver_gen.generate_with_overrides(ir, overrides)?);
 
         Ok(files)
     }

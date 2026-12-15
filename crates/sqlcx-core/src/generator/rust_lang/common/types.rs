@@ -1,11 +1,28 @@
-// SQL→Rust type mapping shared across Rust drivers (sqlx, tokio-postgres).
+// SQL->Rust type mapping shared across Rust schema and driver generators.
 
-use crate::ir::{ColumnDef, SqlType, SqlTypeCategory};
+use crate::generator::find_type_override;
+use crate::ir::{ColumnDef, Overrides, SqlType, SqlTypeCategory};
 
-/// Map a SQL type to its Rust type for query row structs.
+/// Map a SQL type to its Rust type for query row and model structs.
 pub fn rust_type(sql_type: &SqlType) -> String {
+    rust_type_with_overrides(sql_type, &Overrides::new())
+}
+
+/// Map a SQL type to its Rust type, applying custom type overrides first.
+pub fn rust_type_with_overrides(sql_type: &SqlType, overrides: &Overrides) -> String {
+    if let Some(override_type) = find_type_override(sql_type, overrides) {
+        return match override_type {
+            "string" | "str" => "String".to_string(),
+            "number" => "i64".to_string(),
+            "int" => "i32".to_string(),
+            "float" => "f64".to_string(),
+            "boolean" | "bool" => "bool".to_string(),
+            other => other.to_string(),
+        };
+    }
+
     if let Some(elem) = &sql_type.element_type {
-        return format!("Vec<{}>", rust_type(elem));
+        return format!("Vec<{}>", rust_type_with_overrides(elem, overrides));
     }
 
     match sql_type.category {
@@ -48,10 +65,15 @@ pub fn date_type(raw: &str) -> String {
     }
 }
 
-/// Build a field type for a return column: nullable → `Option<T>`.
+/// Build a field type for a return column: nullable -> `Option<T>`.
 pub fn row_field_type(col: &ColumnDef) -> String {
-    let base = rust_type(&col.sql_type);
-    if col.nullable {
+    row_field_type_with_overrides(col, &Overrides::new())
+}
+
+/// Build a field type for a return column with custom overrides: nullable -> `Option<T>`.
+pub fn row_field_type_with_overrides(col: &ColumnDef, overrides: &Overrides) -> String {
+    let base = rust_type_with_overrides(&col.sql_type, overrides);
+    if col.nullable && !base.starts_with("Option<") {
         format!("Option<{}>", base)
     } else {
         base
@@ -60,7 +82,12 @@ pub fn row_field_type(col: &ColumnDef) -> String {
 
 /// Map a SQL type to its Rust function parameter type (using references).
 pub fn param_type(sql_type: &SqlType) -> String {
-    let base = rust_type(sql_type);
+    param_type_with_overrides(sql_type, &Overrides::new())
+}
+
+/// Map a SQL type to its Rust function parameter type with custom overrides.
+pub fn param_type_with_overrides(sql_type: &SqlType, overrides: &Overrides) -> String {
+    let base = rust_type_with_overrides(sql_type, overrides);
     match base.as_str() {
         "String" => "&str".to_string(),
         "Vec<u8>" => "&[u8]".to_string(),

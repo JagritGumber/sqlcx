@@ -6,14 +6,14 @@ use std::path::Path;
 
 use crate::error::Result;
 use crate::generator::go::common::{
-    escape_sql, func_params, generate_result_struct, generate_row_struct, query_args, scan_fields,
-    sql_const_name,
+    escape_sql, func_params_with_overrides, generate_result_struct,
+    generate_row_struct_with_overrides, query_args, scan_fields, sql_const_name,
 };
 use crate::generator::{DriverGenerator, GeneratedFile};
-use crate::ir::{ColumnDef, QueryCommand, QueryDef, SqlcxIR};
+use crate::ir::{ColumnDef, Overrides, QueryCommand, QueryDef, SqlcxIR};
 use crate::utils::pascal_case;
 
-use super::structs::go_imports_for_columns;
+use super::structs::go_imports_for_columns_with_overrides;
 
 /// Go's `database/sql` package is driver-agnostic — any third-party driver
 /// can plug into the same interface. The generated code is identical across
@@ -132,10 +132,14 @@ func New(db DBTX) *Queries {
 
 /// Generate a full query function. `backend` determines the placeholder
 /// style in the emitted SQL constant.
-fn generate_query_function(backend: DatabaseSqlBackend, query: &QueryDef) -> String {
+fn generate_query_function(
+    backend: DatabaseSqlBackend,
+    query: &QueryDef,
+    overrides: &Overrides,
+) -> String {
     let const_name = sql_const_name(&query.name);
     let func_name = pascal_case(&query.name);
-    let params = func_params(query);
+    let params = func_params_with_overrides(query, overrides);
 
     let mut parts: Vec<String> = Vec::new();
 
@@ -174,7 +178,7 @@ fn generate_query_function(backend: DatabaseSqlBackend, query: &QueryDef) -> Str
     match query.command {
         QueryCommand::One => {
             let row_type = format!("{}Row", pascal_case(&query.name));
-            if let Some(row_struct) = generate_row_struct(query) {
+            if let Some(row_struct) = generate_row_struct_with_overrides(query, overrides) {
                 parts.push(row_struct);
             }
             let scans = scan_fields(&query.returns);
@@ -195,7 +199,7 @@ fn generate_query_function(backend: DatabaseSqlBackend, query: &QueryDef) -> Str
         }
         QueryCommand::Many => {
             let row_type = format!("{}Row", pascal_case(&query.name));
-            if let Some(row_struct) = generate_row_struct(query) {
+            if let Some(row_struct) = generate_row_struct_with_overrides(query, overrides) {
                 parts.push(row_struct);
             }
             let scans = scan_fields(&query.returns);
@@ -248,14 +252,14 @@ fn generate_query_function(backend: DatabaseSqlBackend, query: &QueryDef) -> Str
 }
 
 /// Collect imports needed for a set of queries.
-fn collect_query_imports(queries: &[QueryDef]) -> BTreeSet<String> {
+fn collect_query_imports(queries: &[QueryDef], overrides: &Overrides) -> BTreeSet<String> {
     let mut imports = BTreeSet::new();
     imports.insert("context".to_string());
 
     let mut needs_database_sql = false;
     for query in queries {
         // Check return columns
-        let ret_imports = go_imports_for_columns(&query.returns);
+        let ret_imports = go_imports_for_columns_with_overrides(&query.returns, overrides);
         imports.extend(ret_imports);
 
         // Check if we need database/sql (for sql.ErrNoRows in :one queries)
@@ -273,7 +277,7 @@ fn collect_query_imports(queries: &[QueryDef]) -> BTreeSet<String> {
                 nullable: false,
                 has_default: false,
             };
-            let col_imports = go_imports_for_columns(&[col]);
+            let col_imports = go_imports_for_columns_with_overrides(&[col], overrides);
             imports.extend(col_imports);
         }
     }
@@ -293,7 +297,15 @@ impl DatabaseSqlGenerator {
     }
 
     pub fn generate_query_file(&self, queries: &[QueryDef]) -> String {
-        let imports = collect_query_imports(queries);
+        self.generate_query_file_with_overrides(queries, &Overrides::new())
+    }
+
+    pub fn generate_query_file_with_overrides(
+        &self,
+        queries: &[QueryDef],
+        overrides: &Overrides,
+    ) -> String {
+        let imports = collect_query_imports(queries, overrides);
         let imports_str = if imports.is_empty() {
             String::new()
         } else {
@@ -303,7 +315,7 @@ impl DatabaseSqlGenerator {
 
         let functions: Vec<String> = queries
             .iter()
-            .map(|q| generate_query_function(self.backend, q))
+            .map(|q| generate_query_function(self.backend, q, overrides))
             .collect();
 
         let mut content = String::new();
@@ -320,6 +332,14 @@ impl DatabaseSqlGenerator {
 
 impl DriverGenerator for DatabaseSqlGenerator {
     fn generate(&self, ir: &SqlcxIR) -> Result<Vec<GeneratedFile>> {
+        self.generate_with_overrides(ir, &Overrides::new())
+    }
+
+    fn generate_with_overrides(
+        &self,
+        ir: &SqlcxIR,
+        overrides: &Overrides,
+    ) -> Result<Vec<GeneratedFile>> {
         let mut files = Vec::new();
 
         // client.go
@@ -328,7 +348,7 @@ impl DriverGenerator for DatabaseSqlGenerator {
             content: self.generate_client(),
         });
 
-        // Group queries by source_file → one .queries.go per file
+        // Group queries by source_file -> one .queries.go per file
         let mut grouped: BTreeMap<String, Vec<&QueryDef>> = BTreeMap::new();
         for query in &ir.queries {
             grouped
@@ -344,7 +364,7 @@ impl DriverGenerator for DatabaseSqlGenerator {
             let owned: Vec<QueryDef> = queries.iter().map(|q| (*q).clone()).collect();
             files.push(GeneratedFile {
                 path: format!("{}.queries.go", basename),
-                content: self.generate_query_file(&owned),
+                content: self.generate_query_file_with_overrides(&owned, overrides),
             });
         }
 
@@ -452,7 +472,7 @@ mod tests {
             returns: vec![],
             source_file: "q.sql".to_string(),
         };
-        let out = generate_query_function(DatabaseSqlBackend::MySql, &query);
+        let out = generate_query_function(DatabaseSqlBackend::MySql, &query, &Overrides::new());
         // Two `?` in the SQL const.
         assert_eq!(out.matches('?').count(), 2);
         // Two `q` args in the Query/Exec call.
@@ -492,7 +512,7 @@ mod tests {
             returns: vec![],
             source_file: "q.sql".to_string(),
         };
-        let out = generate_query_function(DatabaseSqlBackend::Sqlite, &query);
+        let out = generate_query_function(DatabaseSqlBackend::Sqlite, &query, &Overrides::new());
         // Must be `, b, a)` (document order), NOT `, a, b)` (param-index order).
         assert!(out.contains(", b, a)"), "expected `, b, a)` in: {out}");
         assert!(!out.contains(", a, b)"));
@@ -513,5 +533,33 @@ mod tests {
             !content.contains("\"database/sql\""),
             "unused database/sql import would fail go build:\n{content}"
         );
+    }
+
+    #[test]
+    fn query_file_honors_custom_type_overrides() {
+        let parser = PostgresParser::new();
+        let (tables, enums) = parser
+            .parse_schema(
+                "CREATE TABLE tokens (id UUID PRIMARY KEY, expires_at TIMESTAMP NOT NULL);",
+            )
+            .unwrap();
+        let queries = parser
+            .parse_queries(
+                "-- name: GetToken :one\nSELECT id, expires_at FROM tokens WHERE id = $1;",
+                &tables,
+                &enums,
+                "queries/tokens.sql",
+            )
+            .unwrap();
+        let mut overrides = Overrides::new();
+        overrides.insert("uuid".to_string(), "uuid.UUID".to_string());
+        overrides.insert("timestamp".to_string(), "string".to_string());
+
+        let content = DatabaseSqlGenerator::postgres()
+            .generate_query_file_with_overrides(&queries, &overrides);
+        assert!(content.contains("Id uuid.UUID `db:\"id\" json:\"id\"`"));
+        assert!(content.contains("ExpiresAt string `db:\"expires_at\" json:\"expires_at\"`"));
+        assert!(content.contains("GetToken(ctx context.Context, id uuid.UUID)"));
+        assert!(!content.contains("\"time\""));
     }
 }

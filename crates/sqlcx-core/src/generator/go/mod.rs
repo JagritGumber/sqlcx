@@ -51,7 +51,7 @@ impl LanguagePlugin for GoPlugin {
 
         let mut files = Vec::new();
         files.push(schema_gen.generate(ir, overrides)?);
-        files.extend(driver_gen.generate(ir)?);
+        files.extend(driver_gen.generate_with_overrides(ir, overrides)?);
         Ok(files)
     }
 }

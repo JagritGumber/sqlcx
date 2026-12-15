@@ -8,4 +8,7 @@
 
 pub mod types;
 
-pub use types::{date_type, number_type, param_type, row_field_type, rust_type};
+pub use types::{
+    date_type, number_type, param_type, param_type_with_overrides, row_field_type,
+    row_field_type_with_overrides, rust_type, rust_type_with_overrides,
+};

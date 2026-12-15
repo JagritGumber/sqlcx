@@ -4,12 +4,20 @@
 // escape are identical across database/sql and pgx. Client interfaces and
 // query-function bodies stay per-driver.
 
-use crate::generator::go::structs::{go_base_type, go_column_type};
-use crate::ir::{ColumnDef, QueryDef};
+use crate::generator::go::structs::{go_base_type_with_overrides, go_column_type_with_overrides};
+use crate::ir::{ColumnDef, Overrides, QueryDef};
 use crate::utils::pascal_case;
 
 /// Generate the row struct for queries that return non-table columns.
 pub fn generate_row_struct(query: &QueryDef) -> Option<String> {
+    generate_row_struct_with_overrides(query, &Overrides::new())
+}
+
+/// Generate the row struct applying custom type overrides.
+pub fn generate_row_struct_with_overrides(
+    query: &QueryDef,
+    overrides: &Overrides,
+) -> Option<String> {
     if query.returns.is_empty() {
         return None;
     }
@@ -19,7 +27,7 @@ pub fn generate_row_struct(query: &QueryDef) -> Option<String> {
         .iter()
         .map(|col| {
             let field_name = pascal_case(col.alias.as_deref().unwrap_or(&col.name));
-            let field_type = go_column_type(col);
+            let field_type = go_column_type_with_overrides(col, overrides);
             format!(
                 "\t{} {} `db:\"{}\" json:\"{}\"`",
                 field_name,
@@ -56,6 +64,11 @@ pub fn scan_fields(columns: &[ColumnDef]) -> String {
 
 /// Generate the function signature params for a query.
 pub fn func_params(query: &QueryDef) -> String {
+    func_params_with_overrides(query, &Overrides::new())
+}
+
+/// Generate the function signature params for a query applying custom type overrides.
+pub fn func_params_with_overrides(query: &QueryDef, overrides: &Overrides) -> String {
     if query.params.is_empty() {
         return "ctx context.Context".to_string();
     }
@@ -71,7 +84,7 @@ pub fn func_params(query: &QueryDef) -> String {
                 nullable: false,
                 has_default: false,
             };
-            format!("{} {}", p.name, param_go_type(&col))
+            format!("{} {}", p.name, param_go_type(&col, overrides))
         })
         .collect();
     format!("ctx context.Context, {}", params.join(", "))
@@ -96,10 +109,11 @@ pub fn escape_sql(s: &str) -> String {
 }
 
 /// Generate a Go function parameter type from a column (pointer if nullable).
-fn param_go_type(col: &ColumnDef) -> String {
-    if col.nullable {
-        format!("*{}", go_base_type(&col.sql_type))
+fn param_go_type(col: &ColumnDef, overrides: &Overrides) -> String {
+    let base = go_base_type_with_overrides(&col.sql_type, overrides);
+    if col.nullable && !base.starts_with('*') {
+        format!("*{}", base)
     } else {
-        go_base_type(&col.sql_type)
+        base
     }
 }

@@ -1,77 +1,27 @@
 use crate::error::Result;
+use crate::generator::rust_lang::common::rust_type_with_overrides;
 use crate::generator::{GeneratedFile, SchemaGenerator};
-use crate::ir::{ColumnDef, Overrides, SqlType, SqlTypeCategory, SqlcxIR};
+use crate::ir::{ColumnDef, Overrides, SqlType, SqlcxIR};
 use crate::utils::pascal_case;
 
 pub struct SerdeStructGenerator;
 
 // ── Type mapping ──────────────────────────────────────────────────────────────
 
-/// Map a SQL type to its Rust type string, considering the raw SQL type for
-/// numeric precision.
-fn rust_type(sql_type: &SqlType, _overrides: &Overrides) -> String {
-    if let Some(elem) = &sql_type.element_type {
-        return format!("Vec<{}>", rust_type(elem, _overrides));
-    }
-
-    match &sql_type.category {
-        SqlTypeCategory::String | SqlTypeCategory::Uuid | SqlTypeCategory::Enum => {
-            "String".to_string()
-        }
-        SqlTypeCategory::Number => number_type(&sql_type.raw),
-        SqlTypeCategory::Boolean => "bool".to_string(),
-        SqlTypeCategory::Date => date_type(&sql_type.raw),
-        SqlTypeCategory::Json => "serde_json::Value".to_string(),
-        SqlTypeCategory::Binary => "Vec<u8>".to_string(),
-        SqlTypeCategory::Unknown => "serde_json::Value".to_string(),
-    }
-}
-
-/// Determine the Rust numeric type from the raw SQL type name.
-fn number_type(raw: &str) -> String {
-    let upper = raw.to_uppercase();
-    if upper.contains("BIGINT") || upper.contains("BIGSERIAL") {
-        "i64".to_string()
-    } else if upper.contains("REAL")
-        || upper.contains("FLOAT")
-        || upper.contains("DOUBLE")
-        || upper.contains("DECIMAL")
-        || upper.contains("NUMERIC")
-    {
-        "f64".to_string()
-    } else {
-        // SERIAL, INT, INTEGER, SMALLINT, TINYINT, MEDIUMINT
-        "i32".to_string()
-    }
-}
-
-/// Determine the Rust chrono type from the raw SQL type name.
-fn date_type(raw: &str) -> String {
-    let upper = raw.to_uppercase();
-    if upper.contains("TIMESTAMP") || upper.contains("DATETIME") {
-        "chrono::NaiveDateTime".to_string()
-    } else if upper.contains("TIME") {
-        "chrono::NaiveTime".to_string()
-    } else {
-        // DATE
-        "chrono::NaiveDate".to_string()
-    }
-}
-
 /// Build a select-row field type: nullable columns get `Option<T>`.
 fn select_field_type(col: &ColumnDef, overrides: &Overrides) -> String {
-    let base = rust_type(&col.sql_type, overrides);
-    if col.nullable {
+    let base = rust_type_with_overrides(&col.sql_type, overrides);
+    if col.nullable && !base.starts_with("Option<") {
         format!("Option<{}>", base)
     } else {
         base
     }
 }
 
-/// Build an insert-row field type: columns with defaults become `Option<T>`.
+/// Build an insert-row field type: columns with defaults or nullable become `Option<T>`.
 fn insert_field_type(col: &ColumnDef, overrides: &Overrides) -> String {
-    let base = rust_type(&col.sql_type, overrides);
-    if col.has_default || col.nullable {
+    let base = rust_type_with_overrides(&col.sql_type, overrides);
+    if (col.has_default || col.nullable) && !base.starts_with("Option<") {
         format!("Option<{}>", base)
     } else {
         base
@@ -80,14 +30,19 @@ fn insert_field_type(col: &ColumnDef, overrides: &Overrides) -> String {
 
 // ── Import collection ─────────────────────────────────────────────────────────
 
-/// Collect the set of imports needed based on column types.
-fn collect_imports(tables: &[crate::ir::TableDef]) -> Vec<String> {
+/// Collect the set of imports needed based on resolved column types after overrides.
+fn collect_imports(tables: &[crate::ir::TableDef], overrides: &Overrides) -> Vec<String> {
     let mut needs_chrono = false;
     let mut needs_serde_json = false;
 
     for table in tables {
         for col in &table.columns {
-            check_type_imports(&col.sql_type, &mut needs_chrono, &mut needs_serde_json);
+            check_type_imports(
+                &col.sql_type,
+                overrides,
+                &mut needs_chrono,
+                &mut needs_serde_json,
+            );
         }
     }
 
@@ -101,15 +56,18 @@ fn collect_imports(tables: &[crate::ir::TableDef]) -> Vec<String> {
     imports
 }
 
-fn check_type_imports(sql_type: &SqlType, needs_chrono: &mut bool, needs_serde_json: &mut bool) {
-    if let Some(elem) = &sql_type.element_type {
-        check_type_imports(elem, needs_chrono, needs_serde_json);
-        return;
+fn check_type_imports(
+    sql_type: &SqlType,
+    overrides: &Overrides,
+    needs_chrono: &mut bool,
+    needs_serde_json: &mut bool,
+) {
+    let resolved = rust_type_with_overrides(sql_type, overrides);
+    if resolved.contains("chrono::") {
+        *needs_chrono = true;
     }
-    match &sql_type.category {
-        SqlTypeCategory::Date => *needs_chrono = true,
-        SqlTypeCategory::Json | SqlTypeCategory::Unknown => *needs_serde_json = true,
-        _ => {}
+    if resolved.contains("serde_json::") {
+        *needs_serde_json = true;
     }
 }
 
@@ -167,7 +125,7 @@ impl SerdeStructGenerator {
         parts.push("// Code generated by sqlcx. DO NOT EDIT.".to_string());
 
         // Imports
-        let imports = collect_imports(&ir.tables);
+        let imports = collect_imports(&ir.tables, overrides);
         parts.push(imports.join("\n"));
 
         // Structs for each table
@@ -194,6 +152,7 @@ impl SchemaGenerator for SerdeStructGenerator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generator::rust_lang::common::{date_type, number_type};
     use crate::ir::*;
     use crate::parser::DatabaseParser;
     use crate::parser::postgres::PostgresParser;
@@ -288,5 +247,39 @@ mod tests {
         );
         assert_eq!(date_type("DATE"), "chrono::NaiveDate");
         assert_eq!(date_type("TIME"), "chrono::NaiveTime");
+    }
+
+    #[test]
+    fn applies_custom_type_overrides_and_prunes_unused_imports() {
+        let schema = r#"
+CREATE TABLE invoices (
+  id UUID PRIMARY KEY,
+  amount NUMERIC(10, 2) NOT NULL,
+  issued_at TIMESTAMP NOT NULL,
+  payload JSONB,
+  tags UUID[] NOT NULL
+);
+"#;
+        let parser = PostgresParser::new();
+        let (tables, enums) = parser.parse_schema(schema).unwrap();
+        let ir = SqlcxIR {
+            tables,
+            queries: vec![],
+            enums,
+        };
+        let mut overrides = HashMap::new();
+        overrides.insert("uuid".to_string(), "uuid::Uuid".to_string());
+        overrides.insert("numeric".to_string(), "rust_decimal::Decimal".to_string());
+        overrides.insert("timestamp".to_string(), "string".to_string());
+        overrides.insert("jsonb".to_string(), "String".to_string());
+
+        let content = SerdeStructGenerator.generate_schema_file(&ir, &overrides);
+        assert!(content.contains("pub id: uuid::Uuid,"));
+        assert!(content.contains("pub amount: rust_decimal::Decimal,"));
+        assert!(content.contains("pub issued_at: String,"));
+        assert!(content.contains("pub payload: Option<String>,"));
+        assert!(content.contains("pub tags: Vec<uuid::Uuid>,"));
+        assert!(!content.contains("use chrono;"));
+        assert!(!content.contains("use serde_json;"));
     }
 }

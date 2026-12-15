@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use regex::Regex;
 
@@ -31,21 +32,19 @@ impl Annotations {
 
 // ── Regex patterns ────────────────────────────────────────────────────────────
 
-fn header_re() -> Regex {
-    Regex::new(r"--\s*name:\s*(\w+)\s+:(one|many|exec(?:result)?)").unwrap()
-}
+static HEADER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"--\s*name:\s*(\w+)\s+:(one|many|exec(?:result)?)").unwrap());
 
-fn param_re() -> Regex {
-    Regex::new(r"--\s*@param\s+\$(\d+)\s+(\w+)").unwrap()
-}
+static PARAM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"--\s*@param\s+\$(\d+)\s+(\w+)").unwrap());
 
-fn enum_re() -> Regex {
-    Regex::new(r#"--\s*@enum\s*\(\s*(.*?)\s*\)"#).unwrap()
-}
+static ENUM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"--\s*@enum\s*\(\s*(.*?)\s*\)"#).unwrap());
 
-fn json_re() -> Regex {
-    Regex::new(r"--\s*@json\s*\(\s*([\s\S]+?)\s*\)\s*$").unwrap()
-}
+static JSON_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"--\s*@json\s*\(\s*([\s\S]+?)\s*\)\s*$").unwrap());
+
+static ENUM_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""([^"]*?)""#).unwrap());
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -84,8 +83,10 @@ fn split_top_level(s: &str) -> Vec<&str> {
 }
 
 fn parse_enum_values(inner: &str) -> Vec<String> {
-    let re = Regex::new(r#""([^"]*?)""#).unwrap();
-    re.captures_iter(inner).map(|c| c[1].to_string()).collect()
+    ENUM_VALUE_RE
+        .captures_iter(inner)
+        .map(|c| c[1].to_string())
+        .collect()
 }
 
 // ── JSON shape parser ─────────────────────────────────────────────────────────
@@ -107,7 +108,7 @@ impl<'a> JsonParser<'a> {
             return Err(format!(
                 "unexpected trailing content at pos {}: {:?}",
                 self.pos,
-                &self.input[self.pos..].chars().take(10).collect::<String>()
+                self.input[self.pos..].chars().take(10).collect::<String>()
             ));
         }
         Ok(shape)
@@ -278,10 +279,10 @@ pub fn extract_annotations(sql: &str) -> (String, Annotations) {
     let mut annotations = Annotations::new();
     let mut kept_lines: Vec<&str> = Vec::new();
 
-    let h_re = header_re();
-    let p_re = param_re();
-    let e_re = enum_re();
-    let j_re = json_re();
+    let h_re = &*HEADER_RE;
+    let p_re = &*PARAM_RE;
+    let e_re = &*ENUM_RE;
+    let j_re = &*JSON_RE;
 
     let mut i = 0;
     while i < lines.len() {

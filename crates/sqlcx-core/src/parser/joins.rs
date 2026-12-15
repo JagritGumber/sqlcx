@@ -110,6 +110,8 @@ static AS_SEP_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s+AS\s+")
 // scopes the match to the outer FROM body so subquery JOINs don't
 // false-positive.
 static JOIN_DETECT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bJOIN\b").unwrap());
+static INNER_JOIN_SPLIT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\s+(?:INNER\s+)?JOIN\s+").unwrap());
 
 /// Returns true if the query's *outer* FROM clause contains a JOIN.
 /// Run this instead of matching `\bJOIN\b` against the full SQL —
@@ -239,8 +241,7 @@ pub fn parse_join_clauses<'a>(
         });
     }
 
-    let inner_join_re = Regex::new(r"(?i)\s+(?:INNER\s+)?JOIN\s+").unwrap();
-    let segments: Vec<&str> = inner_join_re.split(from_body).collect();
+    let segments: Vec<&str> = INNER_JOIN_SPLIT_RE.split(from_body).collect();
 
     for segment in segments {
         // Strip ON conditions: take only the part before `ON` (case-insensitive).

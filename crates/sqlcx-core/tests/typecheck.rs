@@ -1,29 +1,59 @@
 // TypeScript e2e: runs `tsc --noEmit` on the generated output for every
-// supported (schema, driver) combination. Skips gracefully if `npx` is missing.
+// supported (schema, driver) combination. Uses the project-local
+// `node_modules/.bin/tsc` installed by `npm --prefix <base> ci` and skips
+// gracefully when those devDependencies are not installed.
 
 mod common;
 
 use common::{Dialect, generate, run_cmd, workspace_root, write_files};
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+
+fn serialize_tsc() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn local_tsc_bin(typecheck_base: &str) -> PathBuf {
+    let bin_name = if cfg!(windows) { "tsc.cmd" } else { "tsc" };
+    workspace_root()
+        .join(typecheck_base)
+        .join("node_modules")
+        .join(".bin")
+        .join(bin_name)
+}
 
 fn run_tsc(typecheck_base: &str, subdir: &str, schema: &str, driver: &str, dialect: Dialect) {
+    let tsc = local_tsc_bin(typecheck_base);
+    if !tsc.exists() {
+        eprintln!(
+            "Skipping TS typecheck ({schema}, {driver}): {} not found (run `npm --prefix {typecheck_base} ci`)",
+            tsc.display()
+        );
+        return;
+    }
+
+    // Multiple tests target the same tsconfig.json (`include: ["generated/**/*.ts"]`),
+    // so serialize writes and tsc invocations to avoid races on `generated/`.
+    let _guard = serialize_tsc().lock().unwrap_or_else(|p| p.into_inner());
+
     let files = generate("typescript", schema, driver, dialect);
-    let gen_dir = workspace_root()
-        .join(typecheck_base)
-        .join("generated")
-        .join(subdir);
+    let gen_root = workspace_root().join(typecheck_base).join("generated");
+    let _ = std::fs::remove_dir_all(&gen_root);
+    let gen_dir = gen_root.join(subdir);
     write_files(&gen_dir, &files);
 
     let tsconfig = format!("{typecheck_base}/tsconfig.json");
-    let mut cmd = Command::new("npx");
-    cmd.args(["tsc", "--noEmit", "--project", &tsconfig])
+    let mut cmd = Command::new(&tsc);
+    cmd.args(["--noEmit", "--project", &tsconfig])
         .current_dir(workspace_root());
 
     let result = run_cmd(&mut cmd, &format!("tsc ({schema}, {driver})"));
     let _ = std::fs::remove_dir_all(&gen_dir);
     match result {
         Ok(true) => {}
-        Ok(false) => eprintln!("Skipping typecheck — npx not available"),
+        Ok(false) => eprintln!("Skipping TS typecheck: tsc not runnable"),
         Err(e) => panic!("{e}"),
     }
 }

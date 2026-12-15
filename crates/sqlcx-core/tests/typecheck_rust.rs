@@ -27,11 +27,32 @@ fn module_name(driver: &str) -> String {
     driver.replace('-', "_")
 }
 
+struct RestoreGuard {
+    lib_rs: PathBuf,
+    original: String,
+    gen_root: PathBuf,
+}
+
+impl Drop for RestoreGuard {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.lib_rs, &self.original);
+        let _ = fs::remove_dir_all(&self.gen_root);
+    }
+}
+
 fn run_cargo_check(driver: &str, dialect: Dialect) {
     let _guard = serialize().lock().unwrap_or_else(|p| p.into_inner());
+    let lib_rs = typecheck_dir().join("src/lib.rs");
+    let original_lib_rs = fs::read_to_string(&lib_rs).expect("read scaffold src/lib.rs");
+    let gen_root = typecheck_dir().join("src/generated");
+    let _restore = RestoreGuard {
+        lib_rs: lib_rs.clone(),
+        original: original_lib_rs,
+        gen_root: gen_root.clone(),
+    };
+
     let files = generate("rust", "serde", driver, dialect);
     let module = module_name(driver);
-    let gen_root = typecheck_dir().join("src/generated");
     let gen_dir = gen_root.join(&module);
     let _ = fs::remove_dir_all(&gen_root);
     write_files(&gen_dir, &files);
@@ -50,7 +71,7 @@ fn run_cargo_check(driver: &str, dialect: Dialect) {
     }
     fs::write(gen_dir.join("mod.rs"), module_rs).unwrap();
     fs::write(
-        typecheck_dir().join("src/lib.rs"),
+        &lib_rs,
         format!("#![allow(unused)]\n#[path = \"generated/{module}/mod.rs\"]\npub mod generated;\n"),
     )
     .unwrap();
@@ -60,7 +81,7 @@ fn run_cargo_check(driver: &str, dialect: Dialect) {
     let result = run_cmd(&mut cmd, &format!("cargo check ({driver})"));
     match result {
         Ok(true) => {}
-        Ok(false) => eprintln!("Skipping Rust typecheck — cargo not available"),
+        Ok(false) => eprintln!("Skipping Rust typecheck: cargo not available"),
         Err(e) => panic!("{e}"),
     }
 }

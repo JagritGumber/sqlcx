@@ -258,12 +258,9 @@ fn collect_query_imports(queries: &[QueryDef]) -> BTreeSet<String> {
         let ret_imports = go_imports_for_columns(&query.returns);
         imports.extend(ret_imports);
 
-        // Check if we need database/sql (for ErrNoRows or Result)
-        match query.command {
-            QueryCommand::One | QueryCommand::ExecResult => {
-                needs_database_sql = true;
-            }
-            _ => {}
+        // Check if we need database/sql (for sql.ErrNoRows in :one queries)
+        if query.command == QueryCommand::One {
+            needs_database_sql = true;
         }
 
         // Check params for time/json imports
@@ -499,5 +496,22 @@ mod tests {
         // Must be `, b, a)` (document order), NOT `, a, b)` (param-index order).
         assert!(out.contains(", b, a)"), "expected `, b, a)` in: {out}");
         assert!(!out.contains(", a, b)"));
+    }
+
+    #[test]
+    fn execresult_only_file_does_not_import_unused_database_sql() {
+        let query = QueryDef {
+            name: "DeleteUser".to_string(),
+            command: QueryCommand::ExecResult,
+            sql: "DELETE FROM users WHERE id = $1".to_string(),
+            params: vec![],
+            returns: vec![],
+            source_file: "delete.sql".to_string(),
+        };
+        let content = DatabaseSqlGenerator::postgres().generate_query_file(&[query]);
+        assert!(
+            !content.contains("\"database/sql\""),
+            "unused database/sql import would fail go build:\n{content}"
+        );
     }
 }

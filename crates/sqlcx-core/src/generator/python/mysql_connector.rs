@@ -22,17 +22,28 @@ fn rewrite_mysql(sql: &str) -> (String, Vec<u32>) {
     let mut result = String::with_capacity(sql.len());
     let mut indices = Vec::new();
     let mut chars = sql.chars().peekable();
+    let mut in_string = false;
     while let Some(c) = chars.next() {
+        if c == '\'' {
+            if in_string && chars.peek() == Some(&'\'') {
+                result.push(c);
+                result.push(chars.next().unwrap());
+                continue;
+            }
+            in_string = !in_string;
+            result.push(c);
+            continue;
+        }
         if c == '%' {
             result.push_str("%%");
-        } else if c == '$' && chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+        } else if !in_string && c == '$' && chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
             let mut num_str = String::new();
             while chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
                 num_str.push(chars.next().unwrap());
             }
             result.push_str("%s");
             indices.push(num_str.parse::<u32>().unwrap_or(0));
-        } else if c == '?' {
+        } else if !in_string && c == '?' {
             result.push_str("%s");
             indices.push(indices.len() as u32 + 1);
         } else {
@@ -157,5 +168,12 @@ mod tests {
         let (sql, idx) = rewrite_mysql("WHERE a = ? AND b = ?");
         assert_eq!(sql, "WHERE a = %s AND b = %s");
         assert_eq!(idx, vec![1, 2]);
+    }
+
+    #[test]
+    fn preserves_placeholders_inside_string_literals() {
+        let (sql, idx) = rewrite_mysql("WHERE note = '100% $1?' AND id = ?");
+        assert_eq!(sql, "WHERE note = '100%% $1?' AND id = %s");
+        assert_eq!(idx, vec![1]);
     }
 }

@@ -39,7 +39,7 @@ pub fn number_type(raw: &str) -> String {
 
 pub fn date_type(raw: &str) -> String {
     let upper = raw.to_uppercase();
-    if upper.contains("TIMESTAMP") {
+    if upper.contains("TIMESTAMP") || upper.contains("DATETIME") {
         "chrono::NaiveDateTime".to_string()
     } else if upper.contains("TIME") {
         "chrono::NaiveTime".to_string()

@@ -15,8 +15,21 @@ impl PyTypeMap for PsycopgGenerator {}
 fn rewrite_named(sql: &str, params: &[ParamDef]) -> String {
     let mut result = String::with_capacity(sql.len());
     let mut chars = sql.chars().peekable();
+    let mut in_string = false;
     while let Some(c) = chars.next() {
-        if c == '$' && chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+        if c == '\'' {
+            if in_string && chars.peek() == Some(&'\'') {
+                result.push(c);
+                result.push(chars.next().unwrap());
+                continue;
+            }
+            in_string = !in_string;
+            result.push(c);
+            continue;
+        }
+        if c == '%' {
+            result.push_str("%%");
+        } else if !in_string && c == '$' && chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
             let mut num_str = String::new();
             while chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
                 num_str.push(chars.next().unwrap());
@@ -119,5 +132,31 @@ mod tests {
         assert!(content.contains("def get_user"));
         assert!(content.contains("%(id)s"));
         insta::assert_snapshot!("psycopg_queries", content);
+    }
+
+    #[test]
+    fn escapes_literal_percent_and_preserves_dollar_in_strings() {
+        use crate::ir::{SqlType, SqlTypeCategory};
+        let params = vec![ParamDef {
+            index: 1,
+            name: "q".to_string(),
+            sql_type: SqlType {
+                raw: "text".to_string(),
+                normalized: "text".to_string(),
+                category: SqlTypeCategory::String,
+                element_type: None,
+                enum_name: None,
+                enum_values: None,
+                json_shape: None,
+            },
+        }];
+        let out = rewrite_named(
+            "WHERE note != 'price $1' AND name ILIKE '%' || $1 || '%'",
+            &params,
+        );
+        assert_eq!(
+            out,
+            "WHERE note != 'price $1' AND name ILIKE '%%' || %(q)s || '%%'"
+        );
     }
 }

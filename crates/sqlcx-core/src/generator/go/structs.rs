@@ -151,7 +151,7 @@ fn compute_padding(field_name: &str, columns: &[ColumnDef], _nullable_insert: bo
         .map(|c| pascal_case(&c.name).len())
         .max()
         .unwrap_or(0);
-    let pad = max_len - field_name.len() + 1;
+    let pad = max_len.saturating_sub(field_name.len()) + 1;
     " ".repeat(pad)
 }
 
@@ -161,7 +161,7 @@ fn compute_padding_refs(field_name: &str, columns: &[&ColumnDef]) -> String {
         .map(|c| pascal_case(&c.name).len())
         .max()
         .unwrap_or(0);
-    let pad = max_len - field_name.len() + 1;
+    let pad = max_len.saturating_sub(field_name.len()) + 1;
     " ".repeat(pad)
 }
 

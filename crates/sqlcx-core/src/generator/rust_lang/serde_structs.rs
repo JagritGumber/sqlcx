@@ -48,7 +48,7 @@ fn number_type(raw: &str) -> String {
 /// Determine the Rust chrono type from the raw SQL type name.
 fn date_type(raw: &str) -> String {
     let upper = raw.to_uppercase();
-    if upper.contains("TIMESTAMP") {
+    if upper.contains("TIMESTAMP") || upper.contains("DATETIME") {
         "chrono::NaiveDateTime".to_string()
     } else if upper.contains("TIME") {
         "chrono::NaiveTime".to_string()
@@ -281,6 +281,7 @@ mod tests {
     #[test]
     fn date_type_mapping() {
         assert_eq!(date_type("TIMESTAMP"), "chrono::NaiveDateTime");
+        assert_eq!(date_type("DATETIME"), "chrono::NaiveDateTime");
         assert_eq!(
             date_type("TIMESTAMP WITHOUT TIME ZONE"),
             "chrono::NaiveDateTime"

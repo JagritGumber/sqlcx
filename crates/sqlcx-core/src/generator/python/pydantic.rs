@@ -73,7 +73,7 @@ fn python_type(sql_type: &SqlType, overrides: &Overrides) -> String {
         SqlTypeCategory::Boolean => "bool".to_string(),
         SqlTypeCategory::Date => {
             let raw_upper = sql_type.raw.to_uppercase();
-            if raw_upper.contains("TIMESTAMP") {
+            if raw_upper.contains("TIMESTAMP") || raw_upper.contains("DATETIME") {
                 "datetime".to_string()
             } else if raw_upper.contains("TIME") {
                 "time".to_string()
@@ -211,7 +211,7 @@ fn collect_type_imports(
     match sql_type.category {
         SqlTypeCategory::Date => {
             let raw_upper = sql_type.raw.to_uppercase();
-            if raw_upper.contains("TIMESTAMP") {
+            if raw_upper.contains("TIMESTAMP") || raw_upper.contains("DATETIME") {
                 *needs_datetime = true;
             } else if raw_upper.contains("TIME") {
                 *needs_time = true;
@@ -476,5 +476,41 @@ mod tests {
         };
         let result = python_type(&sql_type, &HashMap::new());
         assert_eq!(result, "datetime");
+    }
+
+    #[test]
+    fn datetime_maps_to_datetime_and_imports_datetime() {
+        let sql_type = SqlType {
+            raw: "DATETIME".to_string(),
+            normalized: "datetime".to_string(),
+            category: SqlTypeCategory::Date,
+            element_type: None,
+            enum_name: None,
+            enum_values: None,
+            json_shape: None,
+        };
+        assert_eq!(python_type(&sql_type, &HashMap::new()), "datetime");
+
+        let ir = SqlcxIR {
+            tables: vec![TableDef {
+                name: "events".to_string(),
+                columns: vec![ColumnDef {
+                    name: "occurred_at".to_string(),
+                    alias: None,
+                    source_table: None,
+                    sql_type,
+                    nullable: false,
+                    has_default: false,
+                }],
+                primary_key: vec![],
+                unique_constraints: vec![],
+            }],
+            queries: vec![],
+            enums: vec![],
+        };
+        let content = PydanticGenerator.generate_models_file(&ir, &HashMap::new());
+        assert!(content.contains("from datetime import datetime"));
+        assert!(!content.contains("from datetime import time"));
+        assert!(content.contains("occurred_at: datetime"));
     }
 }

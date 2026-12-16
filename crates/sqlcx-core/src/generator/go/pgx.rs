@@ -6,10 +6,11 @@ use std::path::Path;
 
 use crate::error::Result;
 use crate::generator::go::common::{
-    batch_item_args, escape_sql, func_params_with_overrides, generate_batch_params_struct,
-    generate_result_struct, generate_row_struct_with_overrides, query_args, scan_fields,
-    sql_const_name,
+    batch_item_args, build_go_slice_preamble, escape_sql, func_params_with_overrides,
+    generate_batch_params_struct, generate_result_struct, generate_row_struct_with_overrides,
+    query_args, scan_fields, sql_const_name,
 };
+use crate::generator::placeholders::query_has_slice_params;
 use crate::generator::{DriverGenerator, GeneratedFile};
 use crate::ir::{ColumnDef, Overrides, QueryCommand, QueryDef, SqlcxIR};
 use crate::utils::pascal_case;
@@ -49,15 +50,24 @@ fn generate_query_function(query: &QueryDef, overrides: &Overrides) -> String {
     let const_name = sql_const_name(&query.name);
     let func_name = pascal_case(&query.name);
     let params = func_params_with_overrides(query, overrides);
-    let args = query_args(query);
+    let has_slices = query_has_slice_params(&query.params);
 
     let mut parts: Vec<String> = Vec::new();
 
-    parts.push(format!(
-        "const {} = \"{}\"",
-        const_name,
-        escape_sql(&query.sql),
-    ));
+    let (sql_expr, args, preamble) = if has_slices {
+        (
+            "queryBuf.String()".to_string(),
+            ", queryArgs...".to_string(),
+            build_go_slice_preamble(query, true, "any"),
+        )
+    } else {
+        parts.push(format!(
+            "const {} = \"{}\"",
+            const_name,
+            escape_sql(&query.sql),
+        ));
+        (const_name.clone(), query_args(query), String::new())
+    };
 
     match query.command {
         QueryCommand::One => {
@@ -68,7 +78,7 @@ fn generate_query_function(query: &QueryDef, overrides: &Overrides) -> String {
             let scans = scan_fields(&query.returns);
             parts.push(format!(
                 "func (q *Queries) {}({}) (*{}, error) {{\n\
-                \trow := q.db.QueryRow(ctx, {}{})
+                {}\trow := q.db.QueryRow(ctx, {}{})
 \tvar i {}
 \terr := row.Scan({})
 \tif err != nil {{
@@ -78,7 +88,7 @@ fn generate_query_function(query: &QueryDef, overrides: &Overrides) -> String {
 \t\treturn nil, err
 \t}}
 \treturn &i, nil\n}}",
-                func_name, params, row_type, const_name, args, row_type, scans,
+                func_name, params, row_type, preamble, sql_expr, args, row_type, scans,
             ));
         }
         QueryCommand::Many => {
@@ -89,7 +99,7 @@ fn generate_query_function(query: &QueryDef, overrides: &Overrides) -> String {
             let scans = scan_fields(&query.returns);
             parts.push(format!(
                 "func (q *Queries) {}({}) ([]{}, error) {{\n\
-                \trows, err := q.db.Query(ctx, {}{})
+                {}\trows, err := q.db.Query(ctx, {}{})
 \tif err != nil {{
 \t\treturn nil, err
 \t}}
@@ -103,14 +113,14 @@ fn generate_query_function(query: &QueryDef, overrides: &Overrides) -> String {
 \t\titems = append(items, i)
 \t}}
 \treturn items, rows.Err()\n}}",
-                func_name, params, row_type, const_name, args, row_type, row_type, scans,
+                func_name, params, row_type, preamble, sql_expr, args, row_type, row_type, scans,
             ));
         }
         QueryCommand::Exec => {
             parts.push(format!(
                 "func (q *Queries) {}({}) error {{\n\
-                \t_, err := q.db.Exec(ctx, {}{})\n\treturn err\n}}",
-                func_name, params, const_name, args,
+                {}\t_, err := q.db.Exec(ctx, {}{})\n\treturn err\n}}",
+                func_name, params, preamble, sql_expr, args,
             ));
         }
         QueryCommand::ExecResult => {
@@ -118,12 +128,12 @@ fn generate_query_function(query: &QueryDef, overrides: &Overrides) -> String {
             parts.push(generate_result_struct(query));
             parts.push(format!(
                 "func (q *Queries) {}({}) (*{}, error) {{\n\
-                \ttag, err := q.db.Exec(ctx, {}{})
+                {}\ttag, err := q.db.Exec(ctx, {}{})
 \tif err != nil {{
 \t\treturn nil, err
 \t}}
 \treturn &{}{{RowsAffected: tag.RowsAffected()}}, nil\n}}",
-                func_name, params, result_type, const_name, args, result_type,
+                func_name, params, result_type, preamble, sql_expr, args, result_type,
             ));
         }
         QueryCommand::BatchExec => {
@@ -163,6 +173,10 @@ fn collect_query_imports(queries: &[QueryDef], overrides: &Overrides) -> BTreeSe
 
         if query.command == QueryCommand::One {
             needs_pgx_err = true;
+        }
+        if query_has_slice_params(&query.params) {
+            imports.insert("fmt".to_string());
+            imports.insert("strings".to_string());
         }
 
         for param in &query.params {

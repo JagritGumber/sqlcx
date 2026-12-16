@@ -88,6 +88,10 @@ pub struct TableDef {
     pub unique_constraints: Vec<Vec<String>>,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ParamDef {
@@ -95,6 +99,8 @@ pub struct ParamDef {
     pub name: String,
     #[serde(rename = "type")]
     pub sql_type: SqlType,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_slice: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

@@ -87,6 +87,10 @@ pub fn param_type(sql_type: &SqlType) -> String {
 
 /// Map a SQL type to its Rust function parameter type with custom overrides.
 pub fn param_type_with_overrides(sql_type: &SqlType, overrides: &Overrides) -> String {
+    if let Some(elem) = &sql_type.element_type {
+        let elem_ty = rust_type_with_overrides(elem, overrides);
+        return format!("&[{elem_ty}]");
+    }
     let base = rust_type_with_overrides(sql_type, overrides);
     match base.as_str() {
         "String" => "&str".to_string(),

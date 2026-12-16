@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::error::Result;
+use crate::generator::placeholders::extract_sqlc_slices;
 use crate::ir::{ColumnDef, EnumDef, QueryDef, SqlType, SqlTypeCategory, TableDef};
 use crate::parser::compound::{resolve_compound_select_columns, split_compound_branches};
 use crate::parser::cte::resolve_cte_context_for_dialect;
@@ -18,8 +19,8 @@ use crate::parser::upsert::parse_upsert;
 use crate::parser::{
     DatabaseParser, InferredParamCol, apply_column_annotations, build_params,
     extract_insert_value_bindings, extract_subquery_spans, find_from_table_in_sql,
-    mask_sql_string_literals, merge_inferred_params, resolve_inferred_param_types,
-    resolve_returning_columns_in_sql, split_query_blocks,
+    infer_slice_params_in_span, mask_sql_string_literals, merge_inferred_params,
+    resolve_inferred_param_types, resolve_returning_columns_in_sql, split_query_blocks,
 };
 
 // ── Static regex patterns ────────────────────────────────────────────────────
@@ -47,6 +48,20 @@ static PARAM_INDEX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$(\d+)")
 static WHERE_PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?i)(?:(\w+)\s*\(\s*(?:"?(\w+)"?\.)?"?(\w+)"?\s*\)|(?:"?(\w+)"?\.)?"?(\w+)"?)\s*(?:=|!=|<>|<=?|>=?|(?:NOT\s+)?(?:I?LIKE|IN|IS))\s*\$(\d+)"#,
+    )
+    .unwrap()
+});
+
+static ANY_PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?:(\w+)\s*\(\s*(?:"?(\w+)"?\.)?"?(\w+)"?\s*\)|(?:"?(\w+)"?\.)?"?(\w+)"?)\s*(?:=|!=|<>|<=?|>=?|(?:NOT\s+)?I?LIKE)\s*(?:ANY|ALL|SOME)\s*\(\s*\$(\d+)(?:\s*::\s*([A-Za-z0-9_\s"\[\]]+))?\s*\)"#,
+    )
+    .unwrap()
+});
+
+static REVERSE_ANY_PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)\$(\d+)\s*(?:=|!=|<>)\s*(?:ANY|ALL|SOME)\s*\(\s*(?:"?(\w+)"?\.)?"?(\w+)"?\s*\)"#,
     )
     .unwrap()
 });
@@ -355,6 +370,38 @@ fn collect_where_dollar_matches(slice: &str, result: &mut HashMap<u32, InferredP
             }
         }
     }
+
+    // Postgres `col = ANY($1)` / `col != ALL($1)` / `col = SOME($1)` -> array-typed parameter
+    for cap in ANY_PARAM_RE.captures_iter(slice) {
+        if let Ok(idx) = cap[6].parse::<u32>()
+            && idx > 0
+        {
+            if cap.get(1).is_some() && cap.get(3).is_some() {
+                let qualifier = cap.get(2).map(|m| m.as_str().to_lowercase());
+                let col = cap[3].to_lowercase();
+                result.insert(idx, InferredParamCol::new_array(qualifier, col));
+            } else if let Some(m) = cap.get(5) {
+                let word = m.as_str().to_lowercase();
+                if !sql_keywords.contains(word.as_str()) {
+                    let qualifier = cap.get(4).map(|q| q.as_str().to_lowercase());
+                    result.insert(idx, InferredParamCol::new_array(qualifier, word));
+                }
+            }
+        }
+    }
+
+    // Postgres `$1 = ANY(array_col)` -> unwrapped element-typed parameter
+    for cap in REVERSE_ANY_PARAM_RE.captures_iter(slice) {
+        if let Ok(idx) = cap[1].parse::<u32>()
+            && idx > 0
+        {
+            let word = cap[3].to_lowercase();
+            if !sql_keywords.contains(word.as_str()) {
+                let qualifier = cap.get(2).map(|q| q.as_str().to_lowercase());
+                result.insert(idx, InferredParamCol::new_element(qualifier, word));
+            }
+        }
+    }
 }
 
 fn infer_param_columns(sql: &str) -> HashMap<u32, InferredParamCol> {
@@ -477,14 +524,29 @@ impl DatabaseParser for PostgresParser {
                 source_file,
                 true,
             )?;
-            let (effective_tables, main_sql): (&[TableDef], &str) = match &cte_res {
-                Some(res) => (&res.effective_tables, &block.sql[res.main_start..]),
-                None => (tables, &block.sql),
+            let (effective_tables, main_start): (&[TableDef], usize) = match &cte_res {
+                Some(res) => (&res.effective_tables, res.main_start),
+                None => (tables, 0),
             };
+            let main_sql = &block.sql[main_start..];
 
             let table = find_from_table_in_sql(main_sql, effective_tables);
             let alias_map = parse_join_clauses(main_sql, effective_tables, source_file).ok();
-            let param_indices = extract_param_indices(&block.sql);
+            let dollar_param_indices = extract_param_indices(&block.sql);
+            let raw_slices = extract_sqlc_slices(&block.sql);
+            let mut next_slice_idx = dollar_param_indices.iter().copied().max().unwrap_or(0);
+            let mut slice_idx_by_name: HashMap<String, u32> = HashMap::new();
+            let mut indexed_slices: Vec<(usize, usize, u32, String)> = Vec::new();
+            let mut all_param_indices = dollar_param_indices.clone();
+            for s in raw_slices {
+                let key = s.name.to_lowercase();
+                let idx = *slice_idx_by_name.entry(key).or_insert_with(|| {
+                    next_slice_idx += 1;
+                    all_param_indices.push(next_slice_idx);
+                    next_slice_idx
+                });
+                indexed_slices.push((s.start, s.end, idx, s.name));
+            }
 
             let empty_scopes: &[(usize, usize, Vec<TableDef>)] = &[];
             let cte_scopes = cte_res
@@ -498,11 +560,12 @@ impl DatabaseParser for PostgresParser {
                 cte_scopes,
                 &block.sql,
                 effective_tables,
-                &param_indices,
+                &dollar_param_indices,
                 true,
                 source_file,
             )?;
 
+            let masked_full = mask_sql_string_literals(&block.sql);
             let mut inferred_cols = HashMap::new();
             if let Some(res) = &cte_res {
                 for (start, end, scope_tables) in &res.cte_scopes {
@@ -510,6 +573,10 @@ impl DatabaseParser for PostgresParser {
                     let cte_table = find_from_table_in_sql(cte_sql, scope_tables);
                     let cte_alias_map = parse_join_clauses(cte_sql, scope_tables, source_file).ok();
                     let mut cte_inferred = infer_param_columns(cte_sql);
+                    merge_inferred_params(
+                        &mut cte_inferred,
+                        infer_slice_params_in_span(&masked_full, *start, *end, &indexed_slices),
+                    );
                     resolve_inferred_param_types(
                         &mut cte_inferred,
                         cte_table,
@@ -526,6 +593,15 @@ impl DatabaseParser for PostgresParser {
                     let branch_alias_map =
                         parse_join_clauses(branch_sql, effective_tables, source_file).ok();
                     let mut branch_inferred = infer_param_columns(branch_sql);
+                    merge_inferred_params(
+                        &mut branch_inferred,
+                        infer_slice_params_in_span(
+                            &masked_full,
+                            main_start + branch.start,
+                            main_start + branch.end,
+                            &indexed_slices,
+                        ),
+                    );
                     resolve_inferred_param_types(
                         &mut branch_inferred,
                         branch_table,
@@ -535,6 +611,15 @@ impl DatabaseParser for PostgresParser {
                 }
             } else {
                 let mut main_inferred = infer_param_columns(main_sql);
+                merge_inferred_params(
+                    &mut main_inferred,
+                    infer_slice_params_in_span(
+                        &masked_full,
+                        main_start,
+                        block.sql.len(),
+                        &indexed_slices,
+                    ),
+                );
                 resolve_inferred_param_types(&mut main_inferred, table, alias_map.as_ref());
                 merge_inferred_params(&mut inferred_cols, main_inferred);
 
@@ -545,6 +630,15 @@ impl DatabaseParser for PostgresParser {
                     let sub_alias_map =
                         parse_join_clauses(sub_sql, effective_tables, source_file).ok();
                     let mut sub_inferred = infer_param_columns(sub_sql);
+                    merge_inferred_params(
+                        &mut sub_inferred,
+                        infer_slice_params_in_span(
+                            &masked_full,
+                            main_start + sub_start,
+                            main_start + sub_end,
+                            &indexed_slices,
+                        ),
+                    );
                     resolve_inferred_param_types(
                         &mut sub_inferred,
                         sub_table,
@@ -558,7 +652,7 @@ impl DatabaseParser for PostgresParser {
                 &block.comments,
                 table,
                 alias_map.as_ref(),
-                param_indices,
+                all_param_indices,
                 inferred_cols,
             );
             let returns =
@@ -1537,5 +1631,70 @@ DO UPDATE SET name = $3;
             .parse_queries(bad_set, &tables, &enums, "q.sql")
             .unwrap_err();
         assert!(err2.to_string().contains("ghost_col"));
+    }
+
+    #[test]
+    fn infers_array_any_and_sqlc_slice_parameters() {
+        let parser = PostgresParser::new();
+        let (tables, enums) = parser.parse_schema(SCHEMA_SQL).unwrap();
+        let sql = r#"
+-- name: FindUsersByIdsAndTag :many
+SELECT id, name FROM users
+WHERE id = ANY($1) AND email != ALL($2::text[]) AND $3 = ANY(tags);
+
+-- name: FindUsersBySlice :many
+SELECT id, name FROM users
+WHERE id IN (sqlc.slice('user_ids')) AND status = $1;
+"#;
+        let queries = parser
+            .parse_queries(sql, &tables, &enums, "queries/users.sql")
+            .unwrap();
+        assert_eq!(queries.len(), 2);
+
+        let any_q = &queries[0];
+        assert_eq!(any_q.params.len(), 3);
+        assert_eq!(any_q.params[0].name, "id");
+        assert!(!any_q.params[0].is_slice);
+        assert!(any_q.params[0].sql_type.element_type.is_some());
+        assert_eq!(
+            any_q.params[0]
+                .sql_type
+                .element_type
+                .as_ref()
+                .unwrap()
+                .category,
+            SqlTypeCategory::Number
+        );
+        assert_eq!(any_q.params[1].name, "email");
+        assert!(any_q.params[1].sql_type.element_type.is_some());
+        assert_eq!(
+            any_q.params[1]
+                .sql_type
+                .element_type
+                .as_ref()
+                .unwrap()
+                .category,
+            SqlTypeCategory::String
+        );
+        assert_eq!(any_q.params[2].name, "tags");
+        assert!(any_q.params[2].sql_type.element_type.is_none());
+        assert_eq!(any_q.params[2].sql_type.category, SqlTypeCategory::String);
+
+        let slice_q = &queries[1];
+        assert_eq!(slice_q.params.len(), 2);
+        assert_eq!(slice_q.params[0].name, "status");
+        assert!(!slice_q.params[0].is_slice);
+        assert_eq!(slice_q.params[1].name, "user_ids");
+        assert!(slice_q.params[1].is_slice);
+        assert!(slice_q.params[1].sql_type.element_type.is_some());
+        assert_eq!(
+            slice_q.params[1]
+                .sql_type
+                .element_type
+                .as_ref()
+                .unwrap()
+                .category,
+            SqlTypeCategory::Number
+        );
     }
 }

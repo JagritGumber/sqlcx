@@ -4,6 +4,7 @@ use std::path::Path;
 
 use crate::error::Result;
 use crate::generator::keywords::{escape_rust_ident, escape_rust_param_ident};
+use crate::generator::placeholders::{SqlToken, query_has_slice_params, tokenize_sql_params};
 use crate::generator::rust_lang::common::{
     param_type_with_overrides, row_field_type_with_overrides, rust_type_with_overrides,
 };
@@ -84,12 +85,15 @@ fn generate_query_function(query: &QueryDef, overrides: &Overrides) -> String {
     let fn_name = escape_rust_ident(&raw_fn_name);
     let sql_const_name = format!("{}_SQL", raw_fn_name.to_uppercase());
 
+    let has_slices = query_has_slice_params(&query.params);
     let mut parts: Vec<String> = Vec::new();
 
-    parts.push(format!(
-        "pub const {}: &str = {:?};",
-        sql_const_name, query.sql
-    ));
+    if !has_slices {
+        parts.push(format!(
+            "pub const {}: &str = {:?};",
+            sql_const_name, query.sql
+        ));
+    }
 
     let row_struct = generate_row_struct(query, overrides);
     if !row_struct.is_empty() {
@@ -132,15 +136,62 @@ fn generate_query_function(query: &QueryDef, overrides: &Overrides) -> String {
         params_sig.push_str(&format!(", {pname}: {ptype}"));
     }
 
-    let params_array = if query.params.is_empty() {
-        "&[]".to_string()
+    let (sql_expr, params_array, preamble) = if has_slices {
+        let tokens = tokenize_sql_params(&query.sql, &query.params);
+        let mut lines = vec![
+            "    let mut sql = String::new();".to_string(),
+            "    let mut args: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();"
+                .to_string(),
+        ];
+        for tok in tokens {
+            match tok {
+                SqlToken::Literal(lit) => {
+                    lines.push(format!("    sql.push_str({lit:?});"));
+                }
+                SqlToken::ScalarParam(idx) => {
+                    let pname = query
+                        .params
+                        .iter()
+                        .find(|p| p.index == idx)
+                        .map(|p| escape_rust_param_ident(&p.name, "client"))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    lines.push(format!("    args.push(&{pname});"));
+                    lines.push("    sql.push_str(&format!(\"${}\", args.len()));".to_string());
+                }
+                SqlToken::SliceParam { index, .. } => {
+                    let pname = query
+                        .params
+                        .iter()
+                        .find(|p| p.index == index)
+                        .map(|p| escape_rust_param_ident(&p.name, "client"))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    lines.push(format!("    for (idx, v) in {pname}.iter().enumerate() {{"));
+                    lines.push("        if idx > 0 {".to_string());
+                    lines.push("            sql.push_str(\", \");".to_string());
+                    lines.push("        }".to_string());
+                    lines.push("        args.push(v);".to_string());
+                    lines.push("        sql.push_str(&format!(\"${}\", args.len()));".to_string());
+                    lines.push("    }".to_string());
+                }
+            }
+        }
+        (
+            "&sql".to_string(),
+            "&args".to_string(),
+            format!("{}\n", lines.join("\n")),
+        )
     } else {
-        let args: Vec<String> = query
-            .params
-            .iter()
-            .map(|p| format!("&{}", escape_rust_param_ident(&p.name, "client")))
-            .collect();
-        format!("&[{}]", args.join(", "))
+        let params_array = if query.params.is_empty() {
+            "&[]".to_string()
+        } else {
+            let args: Vec<String> = query
+                .params
+                .iter()
+                .map(|p| format!("&{}", escape_rust_param_ident(&p.name, "client")))
+                .collect();
+            format!("&[{}]", args.join(", "))
+        };
+        (sql_const_name.clone(), params_array, String::new())
     };
 
     let (return_type, body) = match query.command {
@@ -152,8 +203,8 @@ fn generate_query_function(query: &QueryDef, overrides: &Overrides) -> String {
                     type_name
                 ),
                 format!(
-                    "    let row = client.query_opt({}, {}).await?;\n    Ok(row.map(|r| {}::from_row(&r)))",
-                    sql_const_name, params_array, type_name
+                    "{preamble}    let row = client.query_opt({}, {}).await?;\n    Ok(row.map(|r| {}::from_row(&r)))",
+                    sql_expr, params_array, type_name
                 ),
             )
         }
@@ -165,23 +216,23 @@ fn generate_query_function(query: &QueryDef, overrides: &Overrides) -> String {
                     type_name
                 ),
                 format!(
-                    "    let rows = client.query({}, {}).await?;\n    Ok(rows.iter().map(|r| {}::from_row(r)).collect())",
-                    sql_const_name, params_array, type_name
+                    "{preamble}    let rows = client.query({}, {}).await?;\n    Ok(rows.iter().map(|r| {}::from_row(r)).collect())",
+                    sql_expr, params_array, type_name
                 ),
             )
         }
         QueryCommand::Exec => (
             "std::result::Result<(), tokio_postgres::Error>".to_string(),
             format!(
-                "    client.execute({}, {}).await?;\n    Ok(())",
-                sql_const_name, params_array
+                "{preamble}    client.execute({}, {}).await?;\n    Ok(())",
+                sql_expr, params_array
             ),
         ),
         QueryCommand::ExecResult => (
             "std::result::Result<u64, tokio_postgres::Error>".to_string(),
             format!(
-                "    let count = client.execute({}, {}).await?;\n    Ok(count)",
-                sql_const_name, params_array
+                "{preamble}    let count = client.execute({}, {}).await?;\n    Ok(count)",
+                sql_expr, params_array
             ),
         ),
         QueryCommand::BatchExec => unreachable!("handled above"),

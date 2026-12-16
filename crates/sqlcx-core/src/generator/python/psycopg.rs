@@ -5,7 +5,7 @@ use crate::error::Result;
 use crate::generator::keywords::escape_python_ident;
 use crate::generator::placeholders::rewrite_named_psycopg;
 use crate::generator::python::common::{
-    PyBodyCtx, PyDriverShape, PyTypeMap, generate_driver_files,
+    PyBodyCtx, PyDriverShape, PySliceStyle, PyTypeMap, generate_driver_files,
 };
 use crate::generator::{DriverGenerator, GeneratedFile};
 use crate::ir::{ParamDef, QueryCommand, QueryDef, SqlcxIR};
@@ -27,6 +27,12 @@ impl PyDriverShape for PsycopgGenerator {
     }
     fn is_async(&self) -> bool {
         false
+    }
+    fn slice_style(&self) -> PySliceStyle {
+        PySliceStyle::PercentS
+    }
+    fn slice_params_arg(&self) -> &'static str {
+        "values"
     }
     fn rewrite_sql(&self, query: &QueryDef) -> String {
         rewrite_named(&query.sql, &query.params)
@@ -125,6 +131,7 @@ mod tests {
                 enum_values: None,
                 json_shape: None,
             },
+            is_slice: false,
         }];
         let out = rewrite_named(
             "WHERE note != 'price $1' AND name ILIKE '%' || $1 || '%'",

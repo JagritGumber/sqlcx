@@ -4,7 +4,7 @@
 
 use crate::error::Result;
 use crate::generator::typescript::common::{
-    BodyCtx, TsDriverShape, TsTypeMap, generate_driver_files, rewrite_to_qmark,
+    BodyCtx, TsDriverShape, TsPlaceholderStyle, TsTypeMap, generate_driver_files, rewrite_to_qmark,
 };
 use crate::generator::{DriverGenerator, GeneratedFile};
 use crate::ir::{QueryCommand, SqlcxIR};
@@ -30,6 +30,9 @@ impl TsDriverShape for Mysql2Generator {
     }
     fn is_async(&self) -> bool {
         true
+    }
+    fn placeholder_style(&self) -> TsPlaceholderStyle {
+        TsPlaceholderStyle::QuestionMark
     }
     fn rewrite_placeholders(&self, sql: &str) -> (String, Vec<u32>) {
         rewrite_to_qmark(sql)

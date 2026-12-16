@@ -10,7 +10,7 @@ pub mod codegen;
 pub mod naming;
 
 pub use codegen::{
-    batch_item_args, escape_sql, func_params, func_params_with_overrides,
+    batch_item_args, build_go_slice_preamble, escape_sql, func_params, func_params_with_overrides,
     generate_batch_params_struct, generate_result_struct, generate_row_struct,
     generate_row_struct_with_overrides, query_args, scan_fields,
 };

@@ -6,6 +6,7 @@
 
 use crate::generator::go::structs::{go_base_type_with_overrides, go_column_type_with_overrides};
 use crate::generator::keywords::{escape_go_exported_ident, escape_go_param_ident};
+use crate::generator::placeholders::{SqlToken, tokenize_sql_params};
 use crate::ir::{ColumnDef, Overrides, QueryDef};
 use crate::utils::pascal_case;
 
@@ -177,6 +178,64 @@ pub fn escape_sql(s: &str) -> String {
         .replace('\n', "\\n")
         .replace('\r', "\\r")
         .replace('\t', "\\t")
+}
+
+/// Build Go dynamic SQL + args preamble for queries containing `sqlc.slice(...)`.
+/// Uses `queryBuf` (`strings.Builder`) and `queryArgs` (`[]any` / `[]interface{}`).
+pub fn build_go_slice_preamble(query: &QueryDef, numbered_dollar: bool, any_type: &str) -> String {
+    let tokens = tokenize_sql_params(&query.sql, &query.params);
+    let mut lines = vec![
+        "\tvar queryBuf strings.Builder".to_string(),
+        format!("\tqueryArgs := make([]{any_type}, 0)"),
+    ];
+
+    for tok in tokens {
+        match tok {
+            SqlToken::Literal(lit) => {
+                lines.push(format!("\tqueryBuf.WriteString(\"{}\")", escape_sql(&lit)));
+            }
+            SqlToken::ScalarParam(idx) => {
+                let pname = query
+                    .params
+                    .iter()
+                    .find(|p| p.index == idx)
+                    .map(|p| escape_go_param_ident(&p.name))
+                    .unwrap_or_else(|| "nil".to_string());
+                lines.push(format!("\tqueryArgs = append(queryArgs, {pname})"));
+                if numbered_dollar {
+                    lines.push(
+                        "\tqueryBuf.WriteString(fmt.Sprintf(\"$%d\", len(queryArgs)))".to_string(),
+                    );
+                } else {
+                    lines.push("\tqueryBuf.WriteString(\"?\")".to_string());
+                }
+            }
+            SqlToken::SliceParam { index, .. } => {
+                let pname = query
+                    .params
+                    .iter()
+                    .find(|p| p.index == index)
+                    .map(|p| escape_go_param_ident(&p.name))
+                    .unwrap_or_else(|| "nil".to_string());
+                lines.push(format!("\tfor idx, v := range {pname} {{"));
+                lines.push("\t\tif idx > 0 {".to_string());
+                lines.push("\t\t\tqueryBuf.WriteString(\", \")".to_string());
+                lines.push("\t\t}".to_string());
+                lines.push("\t\tqueryArgs = append(queryArgs, v)".to_string());
+                if numbered_dollar {
+                    lines.push(
+                        "\t\tqueryBuf.WriteString(fmt.Sprintf(\"$%d\", len(queryArgs)))"
+                            .to_string(),
+                    );
+                } else {
+                    lines.push("\t\tqueryBuf.WriteString(\"?\")".to_string());
+                }
+                lines.push("\t}".to_string());
+            }
+        }
+    }
+
+    format!("{}\n", lines.join("\n"))
 }
 
 /// Generate a Go function parameter type from a column (pointer if nullable).

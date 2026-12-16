@@ -10,6 +10,7 @@ use std::path::Path;
 use crate::error::Result;
 use crate::generator::GeneratedFile;
 use crate::generator::keywords::{escape_ts_ident, ts_prop_access};
+use crate::generator::placeholders::{SqlToken, query_has_slice_params, tokenize_sql_params};
 use crate::generator::typescript::common::{
     TsTypeMap, generate_params_type, generate_row_type, json_stringify,
 };
@@ -26,11 +27,20 @@ pub struct BodyCtx<'a> {
     pub command: QueryCommand,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TsPlaceholderStyle {
+    Dollar,
+    QuestionMark,
+}
+
 pub trait TsDriverShape: TsTypeMap {
     fn imports(&self) -> String;
     fn connection_type(&self) -> &'static str;
     fn connection_param(&self) -> &'static str;
     fn is_async(&self) -> bool;
+    fn placeholder_style(&self) -> TsPlaceholderStyle {
+        TsPlaceholderStyle::Dollar
+    }
     /// Default: no rewrite (pg/bun-sql keep $N). Drivers using `?` override.
     /// Returned indices are occurrence order of $N in the rewritten SQL; an
     /// empty Vec means natural param-declaration order.
@@ -40,6 +50,62 @@ pub trait TsDriverShape: TsTypeMap {
     fn render_body(&self, ctx: &BodyCtx<'_>) -> (String, String);
 }
 
+fn build_ts_slice_preamble(query: &QueryDef, style: TsPlaceholderStyle) -> String {
+    let tokens = tokenize_sql_params(&query.sql, &query.params);
+    let mut lines = vec![
+        "  const values: unknown[] = [];".to_string(),
+        "  const sqlParts: string[] = [];".to_string(),
+    ];
+
+    for token in tokens {
+        match token {
+            SqlToken::Literal(lit) => {
+                lines.push(format!("  sqlParts.push({});", json_stringify(&lit)));
+            }
+            SqlToken::ScalarParam(idx) => {
+                let access = query
+                    .params
+                    .iter()
+                    .find(|p| p.index == idx)
+                    .map(|p| ts_prop_access("params", &p.name))
+                    .unwrap_or_else(|| "undefined".to_string());
+                lines.push(format!("  values.push({access});"));
+                match style {
+                    TsPlaceholderStyle::Dollar => {
+                        lines.push("  sqlParts.push(`$${values.length}`);".to_string());
+                    }
+                    TsPlaceholderStyle::QuestionMark => {
+                        lines.push("  sqlParts.push(\"?\");".to_string());
+                    }
+                }
+            }
+            SqlToken::SliceParam { index, .. } => {
+                let access = query
+                    .params
+                    .iter()
+                    .find(|p| p.index == index)
+                    .map(|p| ts_prop_access("params", &p.name))
+                    .unwrap_or_else(|| "[]".to_string());
+                match style {
+                    TsPlaceholderStyle::Dollar => {
+                        lines.push(format!(
+                            "  sqlParts.push({access}.map((v) => {{ values.push(v); return `$${{values.length}}`; }}).join(\", \"));"
+                        ));
+                    }
+                    TsPlaceholderStyle::QuestionMark => {
+                        lines.push(format!(
+                            "  sqlParts.push({access}.map((v) => {{ values.push(v); return \"?\"; }}).join(\", \"));"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    lines.push("  const querySql = sqlParts.join(\"\");".to_string());
+    lines.join("\n")
+}
+
 pub fn generate_query_function<D: TsDriverShape + ?Sized>(driver: &D, query: &QueryDef) -> String {
     let raw_fn_name = camel_case(&query.name);
     let fn_name = escape_ts_ident(&raw_fn_name);
@@ -47,13 +113,9 @@ pub fn generate_query_function<D: TsDriverShape + ?Sized>(driver: &D, query: &Qu
     let params_type_name = format!("{}Params", pascal_case(&query.name));
     let sql_const_name = format!("{raw_fn_name}Sql");
     let has_params = !query.params.is_empty();
+    let has_slices = query_has_slice_params(&query.params);
     let row_type = generate_row_type(driver, query);
     let params_interface = generate_params_type(driver, query);
-    let (rewritten_sql, indices) = driver.rewrite_placeholders(&query.sql);
-    let sql_const = format!(
-        "export const {sql_const_name} = {};",
-        json_stringify(&rewritten_sql)
-    );
     let params_sig = if query.command == QueryCommand::BatchExec {
         if has_params {
             format!(", batch: readonly {params_type_name}[]")
@@ -65,20 +127,40 @@ pub fn generate_query_function<D: TsDriverShape + ?Sized>(driver: &D, query: &Qu
     } else {
         String::new()
     };
-    let values_spread = build_values_spread(query, &indices);
-    let values_arg = if values_spread.is_empty() {
-        "[]".to_string()
+
+    let (sql_const_opt, return_type, body) = if has_slices {
+        let preamble = build_ts_slice_preamble(query, driver.placeholder_style());
+        let ctx = BodyCtx {
+            sql_const: "querySql",
+            row_type: &row_type_name,
+            values_arg: "values",
+            values_spread: "...values",
+            command: query.command,
+        };
+        let (rt, exec_body) = driver.render_body(&ctx);
+        (None, rt, format!("{preamble}\n{exec_body}"))
     } else {
-        format!("[{values_spread}]")
+        let (rewritten_sql, indices) = driver.rewrite_placeholders(&query.sql);
+        let sql_const = format!(
+            "export const {sql_const_name} = {};",
+            json_stringify(&rewritten_sql)
+        );
+        let values_spread = build_values_spread(query, &indices);
+        let values_arg = if values_spread.is_empty() {
+            "[]".to_string()
+        } else {
+            format!("[{values_spread}]")
+        };
+        let ctx = BodyCtx {
+            sql_const: &sql_const_name,
+            row_type: &row_type_name,
+            values_arg: &values_arg,
+            values_spread: &values_spread,
+            command: query.command,
+        };
+        let (rt, body) = driver.render_body(&ctx);
+        (Some(sql_const), rt, body)
     };
-    let ctx = BodyCtx {
-        sql_const: &sql_const_name,
-        row_type: &row_type_name,
-        values_arg: &values_arg,
-        values_spread: &values_spread,
-        command: query.command,
-    };
-    let (return_type, body) = driver.render_body(&ctx);
     let async_kw = if driver.is_async() { "async " } else { "" };
     let conn = format!(
         "{}: {}",
@@ -95,7 +177,9 @@ pub fn generate_query_function<D: TsDriverShape + ?Sized>(driver: &D, query: &Qu
     if !params_interface.is_empty() {
         parts.push(params_interface);
     }
-    parts.push(sql_const);
+    if let Some(sql_const) = sql_const_opt {
+        parts.push(sql_const);
+    }
     parts.push(signature);
     parts.join("\n\n")
 }

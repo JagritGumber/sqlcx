@@ -6,7 +6,7 @@ use crate::error::Result;
 use crate::generator::keywords::escape_python_ident;
 use crate::generator::placeholders::{PositionalPlaceholderStyle, rewrite_positional_placeholders};
 use crate::generator::python::common::{
-    PyBodyCtx, PyDriverShape, PyTypeMap, generate_driver_files,
+    PyBodyCtx, PyDriverShape, PySliceStyle, PyTypeMap, generate_driver_files,
 };
 use crate::generator::{DriverGenerator, GeneratedFile};
 use crate::ir::{QueryCommand, QueryDef, SqlcxIR};
@@ -28,6 +28,9 @@ impl PyDriverShape for MysqlConnectorGenerator {
     }
     fn is_async(&self) -> bool {
         false
+    }
+    fn slice_style(&self) -> PySliceStyle {
+        PySliceStyle::PercentS
     }
     fn rewrite_sql(&self, query: &QueryDef) -> String {
         rewrite_mysql(&query.sql).0

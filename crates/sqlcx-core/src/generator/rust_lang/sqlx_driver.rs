@@ -4,7 +4,10 @@ use crate::error::Result;
 use crate::generator::keywords::{
     escape_rust_ident, escape_rust_param_ident, rust_ident_needs_rename,
 };
-use crate::generator::placeholders::{PositionalPlaceholderStyle, rewrite_positional_placeholders};
+use crate::generator::placeholders::{
+    PositionalPlaceholderStyle, SqlToken, query_has_slice_params, rewrite_positional_placeholders,
+    tokenize_sql_params,
+};
 use crate::generator::rust_lang::common::{
     param_type_with_overrides, row_field_type_with_overrides, rust_type_with_overrides,
 };
@@ -28,6 +31,14 @@ impl SqlxBackend {
             SqlxBackend::Postgres => "sqlx::PgPool",
             SqlxBackend::MySql => "sqlx::MySqlPool",
             SqlxBackend::Sqlite => "sqlx::SqlitePool",
+        }
+    }
+
+    fn db_type(self) -> &'static str {
+        match self {
+            SqlxBackend::Postgres => "sqlx::Postgres",
+            SqlxBackend::MySql => "sqlx::MySql",
+            SqlxBackend::Sqlite => "sqlx::Sqlite",
         }
     }
 
@@ -151,14 +162,21 @@ fn generate_query_function(
     let fn_name = escape_rust_ident(&raw_fn_name);
     let sql_const_name = format!("{}_SQL", raw_fn_name.to_uppercase());
 
+    let has_slices = query_has_slice_params(&query.params);
     let mut parts: Vec<String> = Vec::new();
 
-    // SQL constant: placeholder style depends on backend.
-    let (rewritten_sql, occurrence_indices) = backend.rewrite_placeholders(&query.sql);
-    parts.push(format!(
-        "pub const {}: &str = {:?};",
-        sql_const_name, rewritten_sql
-    ));
+    // SQL constant: omitted for dynamic slice queries, otherwise placeholder style depends on backend.
+    let (rewritten_sql, occurrence_indices) = if has_slices {
+        (String::new(), Vec::new())
+    } else {
+        backend.rewrite_placeholders(&query.sql)
+    };
+    if !has_slices {
+        parts.push(format!(
+            "pub const {}: &str = {:?};",
+            sql_const_name, rewritten_sql
+        ));
+    }
 
     // Row struct (for :one and :many)
     let row_struct = generate_row_struct(query, overrides);
@@ -217,6 +235,93 @@ fn generate_query_function(
         let pname = escape_rust_param_ident(&p.name, "pool");
         let ptype = param_type_with_overrides(&p.sql_type, overrides);
         params_sig.push_str(&format!(", {pname}: {ptype}"));
+    }
+
+    // Dynamic QueryBuilder path when sqlc.slice(...) parameters are present
+    if has_slices {
+        let tokens = tokenize_sql_params(&query.sql, &query.params);
+        let mut scalar_counts: std::collections::HashMap<u32, usize> =
+            std::collections::HashMap::new();
+        for tok in &tokens {
+            if let SqlToken::ScalarParam(idx) = tok {
+                *scalar_counts.entry(*idx).or_insert(0) += 1;
+            }
+        }
+        let mut qb_lines = vec![format!(
+            "    let mut qb: sqlx::QueryBuilder<{}> = sqlx::QueryBuilder::new(\"\");",
+            backend.db_type()
+        )];
+        for tok in tokens {
+            match tok {
+                SqlToken::Literal(lit) => {
+                    qb_lines.push(format!("    qb.push({lit:?});"));
+                }
+                SqlToken::ScalarParam(idx) => {
+                    let pname = query
+                        .params
+                        .iter()
+                        .find(|p| p.index == idx)
+                        .map(|p| escape_rust_param_ident(&p.name, "pool"))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let expr = if scalar_counts.get(&idx).copied().unwrap_or(0) > 1 {
+                        format!("{pname}.clone()")
+                    } else {
+                        pname
+                    };
+                    qb_lines.push(format!("    qb.push_bind({expr});"));
+                }
+                SqlToken::SliceParam { index, .. } => {
+                    let pname = query
+                        .params
+                        .iter()
+                        .find(|p| p.index == index)
+                        .map(|p| escape_rust_param_ident(&p.name, "pool"))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    qb_lines.push("    {".to_string());
+                    qb_lines.push("        let mut separated = qb.separated(\", \");".to_string());
+                    qb_lines.push(format!("        for v in {pname} {{"));
+                    qb_lines.push("            separated.push_bind(v);".to_string());
+                    qb_lines.push("        }".to_string());
+                    qb_lines.push("    }".to_string());
+                }
+            }
+        }
+        let prefix = qb_lines.join("\n");
+        let (return_type, exec_tail) = match query.command {
+            QueryCommand::One => {
+                let type_name = format!("{}Row", pascal_case(&query.name));
+                (
+                    format!("Result<Option<{}>, sqlx::Error>", type_name),
+                    format!("    qb.build_query_as::<{type_name}>().fetch_optional(pool).await"),
+                )
+            }
+            QueryCommand::Many => {
+                let type_name = format!("{}Row", pascal_case(&query.name));
+                (
+                    format!("Result<Vec<{}>, sqlx::Error>", type_name),
+                    format!("    qb.build_query_as::<{type_name}>().fetch_all(pool).await"),
+                )
+            }
+            QueryCommand::Exec => (
+                "Result<(), sqlx::Error>".to_string(),
+                "    qb.build().execute(pool).await.map(|_| ())".to_string(),
+            ),
+            QueryCommand::ExecResult => {
+                let result_type = format!("{}Result", pascal_case(&query.name));
+                (
+                    format!("Result<{}, sqlx::Error>", result_type),
+                    format!(
+                        "    let result = qb.build().execute(pool).await?;\n    Ok({result_type} {{ rows_affected: result.rows_affected() }})"
+                    ),
+                )
+            }
+            QueryCommand::BatchExec => unreachable!("handled above"),
+        };
+        parts.push(format!(
+            "pub async fn {}({}) -> {} {{\n{}\n{}\n}}",
+            fn_name, params_sig, return_type, prefix, exec_tail
+        ));
+        return parts.join("\n\n");
     }
 
     // Bind calls. For Postgres, bind once per unique param (sqlx + Postgres
@@ -540,6 +645,7 @@ mod tests {
                     enum_values: None,
                     json_shape: None,
                 },
+                is_slice: false,
             }],
             returns: vec![],
             source_file: "q.sql".to_string(),
@@ -575,6 +681,7 @@ mod tests {
                     enum_values: None,
                     json_shape: None,
                 },
+                is_slice: false,
             }],
             returns: vec![],
             source_file: "q.sql".to_string(),

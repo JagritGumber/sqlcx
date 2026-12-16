@@ -10,7 +10,8 @@ pub mod types;
 
 pub use placeholders::rewrite_to_qmark;
 pub use query_fn::{
-    BodyCtx, TsDriverShape, generate_driver_files, generate_queries_file, generate_query_function,
+    BodyCtx, TsDriverShape, TsPlaceholderStyle, generate_driver_files, generate_queries_file,
+    generate_query_function,
 };
 pub use sql_escape::json_stringify;
 pub use types::{TsTypeMap, generate_params_type, generate_row_type, ts_type};

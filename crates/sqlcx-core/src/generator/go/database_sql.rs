@@ -6,12 +6,14 @@ use std::path::Path;
 
 use crate::error::Result;
 use crate::generator::go::common::{
-    batch_item_args, escape_sql, func_params_with_overrides, generate_batch_params_struct,
-    generate_result_struct, generate_row_struct_with_overrides, query_args, scan_fields,
-    sql_const_name,
+    batch_item_args, build_go_slice_preamble, escape_sql, func_params_with_overrides,
+    generate_batch_params_struct, generate_result_struct, generate_row_struct_with_overrides,
+    query_args, scan_fields, sql_const_name,
 };
 use crate::generator::keywords::escape_go_param_ident;
-use crate::generator::placeholders::{PositionalPlaceholderStyle, rewrite_positional_placeholders};
+use crate::generator::placeholders::{
+    PositionalPlaceholderStyle, query_has_slice_params, rewrite_positional_placeholders,
+};
 use crate::generator::{DriverGenerator, GeneratedFile};
 use crate::ir::{ColumnDef, Overrides, QueryCommand, QueryDef, SqlcxIR};
 use crate::utils::pascal_case;
@@ -116,39 +118,50 @@ fn generate_query_function(
     let const_name = sql_const_name(&query.name);
     let func_name = pascal_case(&query.name);
     let params = func_params_with_overrides(query, overrides);
+    let has_slices = query_has_slice_params(&query.params);
+    let numbered_dollar = matches!(backend, DatabaseSqlBackend::Postgres);
 
     let mut parts: Vec<String> = Vec::new();
 
-    // SQL constant — placeholder style depends on backend.
-    let (rewritten_sql, occurrence_indices) = backend.rewrite_placeholders(&query.sql);
-    parts.push(format!(
-        "const {} = \"{}\"",
-        const_name,
-        escape_sql(&rewritten_sql),
-    ));
-
-    // Args — Postgres binds each unique param once (query_args default),
-    // MySQL/SQLite bind one arg per placeholder occurrence (handles reused
-    // and out-of-order $N correctly).
-    let args = if occurrence_indices.is_empty() {
-        query_args(query)
+    let (occurrence_indices, sql_expr, args, preamble) = if has_slices {
+        (
+            Vec::new(),
+            "queryBuf.String()".to_string(),
+            ", queryArgs...".to_string(),
+            build_go_slice_preamble(query, numbered_dollar, "interface{}"),
+        )
     } else {
-        let names: Vec<String> = occurrence_indices
-            .iter()
-            .map(|idx| {
-                query
-                    .params
-                    .iter()
-                    .find(|p| p.index == *idx)
-                    .map(|p| escape_go_param_ident(&p.name))
-                    .unwrap_or_else(|| "nil".to_string())
-            })
-            .collect();
-        if names.is_empty() {
-            String::new()
+        // SQL constant: placeholder style depends on backend.
+        let (rewritten_sql, occurrence_indices) = backend.rewrite_placeholders(&query.sql);
+        parts.push(format!(
+            "const {} = \"{}\"",
+            const_name,
+            escape_sql(&rewritten_sql),
+        ));
+
+        // Args: Postgres binds each unique param once (query_args default),
+        // MySQL/SQLite bind one arg per placeholder occurrence.
+        let args = if occurrence_indices.is_empty() {
+            query_args(query)
         } else {
-            format!(", {}", names.join(", "))
-        }
+            let names: Vec<String> = occurrence_indices
+                .iter()
+                .map(|idx| {
+                    query
+                        .params
+                        .iter()
+                        .find(|p| p.index == *idx)
+                        .map(|p| escape_go_param_ident(&p.name))
+                        .unwrap_or_else(|| "nil".to_string())
+                })
+                .collect();
+            if names.is_empty() {
+                String::new()
+            } else {
+                format!(", {}", names.join(", "))
+            }
+        };
+        (occurrence_indices, const_name.clone(), args, String::new())
     };
 
     match query.command {
@@ -160,7 +173,7 @@ fn generate_query_function(
             let scans = scan_fields(&query.returns);
             parts.push(format!(
                 "func (q *Queries) {}({}) (*{}, error) {{\n\
-                \trow := q.db.QueryRowContext(ctx, {}{})
+                {}\trow := q.db.QueryRowContext(ctx, {}{})
 \tvar i {}
 \terr := row.Scan({})
 \tif err == sql.ErrNoRows {{
@@ -170,7 +183,7 @@ fn generate_query_function(
 \t\treturn nil, err
 \t}}
 \treturn &i, nil\n}}",
-                func_name, params, row_type, const_name, args, row_type, scans,
+                func_name, params, row_type, preamble, sql_expr, args, row_type, scans,
             ));
         }
         QueryCommand::Many => {
@@ -181,7 +194,7 @@ fn generate_query_function(
             let scans = scan_fields(&query.returns);
             parts.push(format!(
                 "func (q *Queries) {}({}) ([]{}, error) {{\n\
-                \trows, err := q.db.QueryContext(ctx, {}{})
+                {}\trows, err := q.db.QueryContext(ctx, {}{})
 \tif err != nil {{
 \t\treturn nil, err
 \t}}
@@ -195,14 +208,14 @@ fn generate_query_function(
 \t\titems = append(items, i)
 \t}}
 \treturn items, rows.Err()\n}}",
-                func_name, params, row_type, const_name, args, row_type, row_type, scans,
+                func_name, params, row_type, preamble, sql_expr, args, row_type, row_type, scans,
             ));
         }
         QueryCommand::Exec => {
             parts.push(format!(
                 "func (q *Queries) {}({}) error {{\n\
-                \t_, err := q.db.ExecContext(ctx, {}{})\n\treturn err\n}}",
-                func_name, params, const_name, args,
+                {}\t_, err := q.db.ExecContext(ctx, {}{})\n\treturn err\n}}",
+                func_name, params, preamble, sql_expr, args,
             ));
         }
         QueryCommand::ExecResult => {
@@ -210,7 +223,7 @@ fn generate_query_function(
             parts.push(generate_result_struct(query));
             parts.push(format!(
                 "func (q *Queries) {}({}) (*{}, error) {{\n\
-                \tresult, err := q.db.ExecContext(ctx, {}{})
+                {}\tresult, err := q.db.ExecContext(ctx, {}{})
 \tif err != nil {{
 \t\treturn nil, err
 \t}}
@@ -219,7 +232,7 @@ fn generate_query_function(
 \t\treturn nil, err
 \t}}
 \treturn &{}{{RowsAffected: affected}}, nil\n}}",
-                func_name, params, result_type, const_name, args, result_type,
+                func_name, params, result_type, preamble, sql_expr, args, result_type,
             ));
         }
         QueryCommand::BatchExec => {
@@ -249,7 +262,11 @@ fn generate_query_function(
 }
 
 /// Collect imports needed for a set of queries.
-fn collect_query_imports(queries: &[QueryDef], overrides: &Overrides) -> BTreeSet<String> {
+fn collect_query_imports(
+    backend: DatabaseSqlBackend,
+    queries: &[QueryDef],
+    overrides: &Overrides,
+) -> BTreeSet<String> {
     let mut imports = BTreeSet::new();
     imports.insert("context".to_string());
 
@@ -262,6 +279,12 @@ fn collect_query_imports(queries: &[QueryDef], overrides: &Overrides) -> BTreeSe
         // Check if we need database/sql (for sql.ErrNoRows in :one queries)
         if query.command == QueryCommand::One {
             needs_database_sql = true;
+        }
+        if query_has_slice_params(&query.params) {
+            imports.insert("strings".to_string());
+            if matches!(backend, DatabaseSqlBackend::Postgres) {
+                imports.insert("fmt".to_string());
+            }
         }
 
         // Check params for time/json imports
@@ -302,7 +325,7 @@ impl DatabaseSqlGenerator {
         queries: &[QueryDef],
         overrides: &Overrides,
     ) -> String {
-        let imports = collect_query_imports(queries, overrides);
+        let imports = collect_query_imports(self.backend, queries, overrides);
         let imports_str = if imports.is_empty() {
             String::new()
         } else {
@@ -465,6 +488,7 @@ mod tests {
                     enum_values: None,
                     json_shape: None,
                 },
+                is_slice: false,
             }],
             returns: vec![],
             source_file: "q.sql".to_string(),
@@ -478,7 +502,7 @@ mod tests {
 
     #[test]
     fn out_of_order_params_bind_in_document_order_in_sqlite() {
-        // WHERE b = $2 AND a = $1 — first ? binds param with index 2,
+        // WHERE b = $2 AND a = $1: first ? binds param with index 2,
         // second binds param with index 1.
         use crate::ir::{ParamDef, SqlType, SqlTypeCategory};
         let int_type = SqlType {
@@ -499,11 +523,13 @@ mod tests {
                     index: 1,
                     name: "a".to_string(),
                     sql_type: int_type.clone(),
+                    is_slice: false,
                 },
                 ParamDef {
                     index: 2,
                     name: "b".to_string(),
                     sql_type: int_type,
+                    is_slice: false,
                 },
             ],
             returns: vec![],

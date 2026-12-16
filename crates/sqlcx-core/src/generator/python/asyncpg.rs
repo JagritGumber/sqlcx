@@ -5,7 +5,7 @@
 use crate::error::Result;
 use crate::generator::keywords::escape_python_ident;
 use crate::generator::python::common::{
-    PyBodyCtx, PyDriverShape, PyTypeMap, generate_driver_files,
+    PyBodyCtx, PyDriverShape, PySliceStyle, PyTypeMap, generate_driver_files,
 };
 use crate::generator::{DriverGenerator, GeneratedFile};
 use crate::ir::{ColumnDef, QueryCommand, QueryDef, SqlcxIR};
@@ -43,6 +43,12 @@ impl PyDriverShape for AsyncpgGenerator {
     }
     fn is_async(&self) -> bool {
         true
+    }
+    fn slice_style(&self) -> PySliceStyle {
+        PySliceStyle::Dollar
+    }
+    fn slice_params_arg(&self) -> &'static str {
+        ", *values"
     }
     fn rewrite_sql(&self, query: &QueryDef) -> String {
         // asyncpg uses native $N — no rewrite.

@@ -15,7 +15,7 @@ use crate::parser::diagnostics::ensure_query_diagnostics_clean;
 use crate::parser::expr::SqlDialect;
 use crate::parser::joins::parse_join_clauses;
 use crate::parser::{
-    DatabaseParser, apply_column_annotations, build_params, extract_qmark_positions,
+    DatabaseParser, apply_column_annotations, build_params, collect_qmark_and_slice_positions,
     extract_subquery_spans, find_from_table_in_sql, infer_qmark_param_columns_in_span,
     mask_sql_string_literals, merge_inferred_params, resolve_inferred_param_types,
     resolve_returning_columns_in_sql, split_query_blocks,
@@ -181,10 +181,6 @@ fn parse_schema_tables(sql: &str) -> Vec<TableDef> {
 
 // -- Query parsing -------------------------------------------------------
 
-fn extract_param_indices(question_positions: &[usize]) -> Vec<u32> {
-    (1..=question_positions.len() as u32).collect()
-}
-
 fn resolve_return_columns(
     sql: &str,
     table: Option<&TableDef>,
@@ -262,8 +258,8 @@ impl DatabaseParser for SqliteParser {
             let main_sql = &block.sql[main_start..];
 
             let masked_full = mask_sql_string_literals(&block.sql);
-            let question_positions = extract_qmark_positions(&masked_full);
-            let param_indices = extract_param_indices(&question_positions);
+            let positions = collect_qmark_and_slice_positions(&block.sql, &masked_full);
+            let param_indices = positions.all_indices.clone();
 
             let table = find_from_table_in_sql(main_sql, effective_tables);
             let alias_map = parse_join_clauses(main_sql, effective_tables, source_file).ok();
@@ -291,12 +287,8 @@ impl DatabaseParser for SqliteParser {
                     let cte_sql = &block.sql[*start..*end];
                     let cte_table = find_from_table_in_sql(cte_sql, scope_tables);
                     let cte_alias_map = parse_join_clauses(cte_sql, scope_tables, source_file).ok();
-                    let mut cte_inferred = infer_qmark_param_columns_in_span(
-                        &masked_full,
-                        *start,
-                        *end,
-                        &question_positions,
-                    );
+                    let mut cte_inferred =
+                        infer_qmark_param_columns_in_span(&masked_full, *start, *end, &positions);
                     resolve_inferred_param_types(
                         &mut cte_inferred,
                         cte_table,
@@ -316,7 +308,7 @@ impl DatabaseParser for SqliteParser {
                         &masked_full,
                         main_start + branch.start,
                         main_start + branch.end,
-                        &question_positions,
+                        &positions,
                     );
                     resolve_inferred_param_types(
                         &mut branch_inferred,
@@ -330,7 +322,7 @@ impl DatabaseParser for SqliteParser {
                     &masked_full,
                     main_start,
                     block.sql.len(),
-                    &question_positions,
+                    &positions,
                 );
                 resolve_inferred_param_types(&mut main_inferred, table, alias_map.as_ref());
                 merge_inferred_params(&mut inferred_cols, main_inferred);
@@ -346,7 +338,7 @@ impl DatabaseParser for SqliteParser {
                         &masked_full,
                         abs_start,
                         abs_end,
-                        &question_positions,
+                        &positions,
                     );
                     resolve_inferred_param_types(
                         &mut sub_inferred,
@@ -907,5 +899,27 @@ INSERT OR REPLACE INTO users (name, email) VALUES (?, ?);
         assert_eq!(replace.params.len(), 2);
         assert_eq!(replace.params[0].name, "name");
         assert_eq!(replace.params[1].name, "email");
+    }
+
+    #[test]
+    fn infers_sqlite_sqlc_slice_with_positional_qmarks() {
+        let parser = SqliteParser::new();
+        let (tables, enums) = parser.parse_schema(SCHEMA_SQL).unwrap();
+        let sql = r#"
+-- name: FindByIdsAndActive :many
+SELECT id, name FROM users
+WHERE id IN (sqlc.slice('ids')) AND is_active = ?;
+"#;
+        let queries = parser.parse_queries(sql, &tables, &enums, "q.sql").unwrap();
+        let q = &queries[0];
+        assert_eq!(q.params.len(), 2);
+        assert_eq!(q.params[0].index, 1);
+        assert_eq!(q.params[0].name, "ids");
+        assert!(q.params[0].is_slice);
+        assert!(q.params[0].sql_type.element_type.is_some());
+        assert_eq!(q.params[1].index, 2);
+        assert_eq!(q.params[1].name, "is_active");
+        assert!(!q.params[1].is_slice);
+        assert_eq!(q.params[1].sql_type.category, SqlTypeCategory::Boolean);
     }
 }

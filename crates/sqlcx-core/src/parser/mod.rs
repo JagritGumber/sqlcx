@@ -431,11 +431,55 @@ pub(crate) fn resolve_returning_columns_in_sql(
     Ok(Some(returns))
 }
 
+static SLICE_LHS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?:(\w+)\s*\(\s*(?:[`"\[]?(\w+)[`"\]]?\.)?[`"\[]?(\w+)[`"\]]?\s*\)|(?:[`"\[]?(\w+)[`"\]]?\.)?[`"\[]?(\w+)[`"\]]?)\s*(?:NOT\s+)?IN\s*\(\s*$"#,
+    )
+    .unwrap()
+});
+
+pub(crate) fn make_array_type(inner: SqlType) -> SqlType {
+    if inner.element_type.is_some() {
+        return inner;
+    }
+    SqlType {
+        raw: format!("{}[]", inner.raw),
+        normalized: format!("{}[]", inner.normalized),
+        category: inner.category.clone(),
+        element_type: Some(Box::new(inner)),
+        enum_name: None,
+        enum_values: None,
+        json_shape: None,
+    }
+}
+
+fn apply_array_transform(
+    col_type: SqlType,
+    wrap_as_array: bool,
+    unwrap_array_element: bool,
+) -> SqlType {
+    if wrap_as_array {
+        make_array_type(col_type)
+    } else if unwrap_array_element {
+        if let Some(elem) = col_type.element_type {
+            *elem
+        } else {
+            col_type
+        }
+    } else {
+        col_type
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct InferredParamCol {
     pub qualifier: Option<String>,
     pub column: String,
     pub resolved_type: Option<SqlType>,
+    pub wrap_as_array: bool,
+    pub unwrap_array_element: bool,
+    pub is_slice: bool,
+    pub explicit_name: Option<String>,
 }
 
 impl InferredParamCol {
@@ -444,6 +488,46 @@ impl InferredParamCol {
             qualifier,
             column,
             resolved_type: None,
+            wrap_as_array: false,
+            unwrap_array_element: false,
+            is_slice: false,
+            explicit_name: None,
+        }
+    }
+
+    pub(crate) fn new_array(qualifier: Option<String>, column: String) -> Self {
+        Self {
+            qualifier,
+            column,
+            resolved_type: None,
+            wrap_as_array: true,
+            unwrap_array_element: false,
+            is_slice: false,
+            explicit_name: None,
+        }
+    }
+
+    pub(crate) fn new_element(qualifier: Option<String>, column: String) -> Self {
+        Self {
+            qualifier,
+            column,
+            resolved_type: None,
+            wrap_as_array: false,
+            unwrap_array_element: true,
+            is_slice: false,
+            explicit_name: None,
+        }
+    }
+
+    pub(crate) fn new_slice(qualifier: Option<String>, column: String, slice_name: String) -> Self {
+        Self {
+            qualifier,
+            column,
+            resolved_type: None,
+            wrap_as_array: true,
+            unwrap_array_element: false,
+            is_slice: true,
+            explicit_name: Some(slice_name),
         }
     }
 }
@@ -465,8 +549,107 @@ pub(crate) fn resolve_inferred_param_types(
         if let Some(col) =
             target_table.and_then(|t| t.columns.iter().find(|c| c.name == inf.column))
         {
-            inf.resolved_type = Some(col.sql_type.clone());
+            inf.resolved_type = Some(apply_array_transform(
+                col.sql_type.clone(),
+                inf.wrap_as_array,
+                inf.unwrap_array_element,
+            ));
         }
+    }
+}
+
+/// Infer column references for `sqlc.slice(...)` occurrences inside `[span_start..span_end]`.
+pub(crate) fn infer_slice_params_in_span(
+    masked_full: &str,
+    span_start: usize,
+    span_end: usize,
+    indexed_slices: &[(usize, usize, u32, String)],
+) -> HashMap<u32, InferredParamCol> {
+    let mut result = HashMap::new();
+    for (s_start, s_end, idx, slice_name) in indexed_slices {
+        if *s_start < span_start || *s_end > span_end {
+            continue;
+        }
+        let prefix = &masked_full[span_start..*s_start];
+        if let Some(cap) = SLICE_LHS_RE.captures(prefix) {
+            if cap.get(1).is_some() && cap.get(3).is_some() {
+                let qualifier = cap.get(2).map(|m| m.as_str().to_lowercase());
+                let col = cap[3].to_lowercase();
+                result.insert(
+                    *idx,
+                    InferredParamCol::new_slice(qualifier, col, slice_name.clone()),
+                );
+            } else if let Some(m) = cap.get(5) {
+                let qualifier = cap.get(4).map(|q| q.as_str().to_lowercase());
+                let col = m.as_str().to_lowercase();
+                result.insert(
+                    *idx,
+                    InferredParamCol::new_slice(qualifier, col, slice_name.clone()),
+                );
+            }
+        } else {
+            result.insert(
+                *idx,
+                InferredParamCol::new_slice(None, slice_name.clone(), slice_name.clone()),
+            );
+        }
+    }
+    result
+}
+
+/// Positional placeholder slots (either `?` or `sqlc.slice(...)`) sorted in SQL document order.
+pub(crate) struct QmarkAndSlicePositions {
+    pub qmark_index_by_pos: HashMap<usize, u32>,
+    pub indexed_slices: Vec<(usize, usize, u32, String)>,
+    pub all_indices: Vec<u32>,
+}
+
+/// Assign 1-based parameter indices in document order across `?` placeholders and `sqlc.slice(...)`.
+pub(crate) fn collect_qmark_and_slice_positions(
+    raw_sql: &str,
+    masked_sql: &str,
+) -> QmarkAndSlicePositions {
+    let slices = crate::generator::placeholders::extract_sqlc_slices(raw_sql);
+    let qmarks: Vec<usize> = extract_qmark_positions(masked_sql)
+        .into_iter()
+        .filter(|pos| !slices.iter().any(|s| *pos >= s.start && *pos < s.end))
+        .collect();
+
+    enum Slot {
+        Qmark(usize),
+        Slice(usize, usize, String),
+    }
+
+    let mut slots: Vec<(usize, Slot)> = Vec::with_capacity(qmarks.len() + slices.len());
+    for pos in qmarks {
+        slots.push((pos, Slot::Qmark(pos)));
+    }
+    for s in slices {
+        slots.push((s.start, Slot::Slice(s.start, s.end, s.name)));
+    }
+    slots.sort_by_key(|(pos, _)| *pos);
+
+    let mut qmark_index_by_pos = HashMap::new();
+    let mut indexed_slices = Vec::new();
+    let mut all_indices = Vec::with_capacity(slots.len());
+
+    for (i, (_, slot)) in slots.into_iter().enumerate() {
+        let idx = (i + 1) as u32;
+        all_indices.push(idx);
+        match slot {
+            Slot::Qmark(pos) => {
+                qmark_index_by_pos.insert(pos, idx);
+            }
+            Slot::Slice(start, end, name) => {
+                indexed_slices.push((start, end, idx, name));
+            }
+        }
+    }
+
+    QmarkAndSlicePositions {
+        qmark_index_by_pos,
+        indexed_slices,
+        all_indices,
     }
 }
 
@@ -480,7 +663,7 @@ pub(crate) fn extract_qmark_positions(masked_sql: &str) -> Vec<usize> {
 fn collect_qmark_where_matches(
     slice: &str,
     slice_global_start: usize,
-    question_positions: &[usize],
+    qmark_index_by_pos: &HashMap<usize, u32>,
     result: &mut HashMap<u32, InferredParamCol>,
 ) {
     let sql_keywords: std::collections::HashSet<&str> = [
@@ -493,8 +676,7 @@ fn collect_qmark_where_matches(
     for cap in SHARED_QMARK_WHERE_PARAM_RE.captures_iter(slice) {
         let match_end = cap.get(0).unwrap().end();
         let global_q_pos = slice_global_start + match_end - 1;
-        if let Some(idx_0based) = question_positions.iter().position(|&p| p == global_q_pos) {
-            let idx = (idx_0based + 1) as u32;
+        if let Some(&idx) = qmark_index_by_pos.get(&global_q_pos) {
             if cap.get(1).is_some() && cap.get(3).is_some() {
                 let qualifier = cap.get(2).map(|m| m.as_str().to_lowercase());
                 result.insert(idx, InferredParamCol::new(qualifier, cap[3].to_lowercase()));
@@ -513,23 +695,19 @@ pub(crate) fn infer_qmark_param_columns_in_span(
     masked_full: &str,
     span_start: usize,
     span_end: usize,
-    question_positions: &[usize],
+    positions: &QmarkAndSlicePositions,
 ) -> HashMap<u32, InferredParamCol> {
     let scope_masked = &masked_full[span_start..span_end];
-    let mut result = HashMap::new();
+    let mut result =
+        infer_slice_params_in_span(masked_full, span_start, span_end, &positions.indexed_slices);
 
     if let Some((_, bindings)) = extract_insert_value_bindings(scope_masked) {
         for (col, val_offset, val_expr) in &bindings {
             for (local_pos, ch) in val_expr.char_indices() {
                 if ch == '?' {
                     let global_pos = span_start + val_offset + local_pos;
-                    if let Some(idx_0based) =
-                        question_positions.iter().position(|&p| p == global_pos)
-                    {
-                        result.insert(
-                            (idx_0based + 1) as u32,
-                            InferredParamCol::new(None, col.clone()),
-                        );
+                    if let Some(&idx) = positions.qmark_index_by_pos.get(&global_pos) {
+                        result.insert(idx, InferredParamCol::new(None, col.clone()));
                     }
                 }
             }
@@ -542,7 +720,7 @@ pub(crate) fn infer_qmark_param_columns_in_span(
                 collect_qmark_where_matches(
                     w_clause,
                     span_start + *w_start,
-                    question_positions,
+                    &positions.qmark_index_by_pos,
                     &mut result,
                 );
             }
@@ -550,16 +728,14 @@ pub(crate) fn infer_qmark_param_columns_in_span(
                 collect_qmark_where_matches(
                     &assign.expr,
                     span_start + assign.expr_start,
-                    question_positions,
+                    &positions.qmark_index_by_pos,
                     &mut result,
                 );
                 for (local_pos, ch) in assign.expr.char_indices() {
                     if ch == '?' {
                         let global_pos = span_start + assign.expr_start + local_pos;
-                        if let Some(idx_0based) =
-                            question_positions.iter().position(|&p| p == global_pos)
-                        {
-                            result.entry((idx_0based + 1) as u32).or_insert_with(|| {
+                        if let Some(&idx) = positions.qmark_index_by_pos.get(&global_pos) {
+                            result.entry(idx).or_insert_with(|| {
                                 InferredParamCol::new(None, assign.column.clone())
                             });
                         }
@@ -570,7 +746,7 @@ pub(crate) fn infer_qmark_param_columns_in_span(
                 collect_qmark_where_matches(
                     w_clause,
                     span_start + *w_start,
-                    question_positions,
+                    &positions.qmark_index_by_pos,
                     &mut result,
                 );
             }
@@ -579,7 +755,12 @@ pub(crate) fn infer_qmark_param_columns_in_span(
         return result;
     }
 
-    collect_qmark_where_matches(scope_masked, span_start, question_positions, &mut result);
+    collect_qmark_where_matches(
+        scope_masked,
+        span_start,
+        &positions.qmark_index_by_pos,
+        &mut result,
+    );
 
     result
 }
@@ -750,7 +931,11 @@ pub(crate) fn build_params(
         .map(|&idx| RawParam {
             index: idx,
             column: inferred_cols.get(&idx).map(|c| c.column.clone()),
-            r#override: ann.param_overrides.get(&idx).cloned(),
+            r#override: ann.param_overrides.get(&idx).cloned().or_else(|| {
+                inferred_cols
+                    .get(&idx)
+                    .and_then(|c| c.explicit_name.clone())
+            }),
         })
         .collect();
 
@@ -770,10 +955,11 @@ pub(crate) fn build_params(
                         .as_deref()
                         .and_then(|q| alias_map.and_then(|m| m.lookup(q)))
                         .or(table);
-                    target_table
+                    let base = target_table
                         .and_then(|tbl| tbl.columns.iter().find(|c| c.name == inf.column))
                         .map(|c| c.sql_type.clone())
-                        .unwrap_or_else(make_unknown_type)
+                        .unwrap_or_else(make_unknown_type);
+                    apply_array_transform(base, inf.wrap_as_array, inf.unwrap_array_element)
                 }
             } else {
                 make_unknown_type()
@@ -783,6 +969,7 @@ pub(crate) fn build_params(
                 index: idx,
                 name: names[i].clone(),
                 sql_type,
+                is_slice: inferred.is_some_and(|inf| inf.is_slice),
             }
         })
         .collect()

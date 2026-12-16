@@ -1,7 +1,12 @@
+use std::collections::HashMap;
+
 use crate::error::Result;
+use crate::generator::enums::{dedup_values, resolve_standalone_enum_names, safe_pascal_type_base};
 use crate::generator::{GeneratedFile, SchemaGenerator};
 use crate::ir::{ColumnDef, EnumDef, JsonShape, Overrides, SqlType, SqlTypeCategory, SqlcxIR};
 use crate::utils::{escape_string, pascal_case};
+
+const ZOD_V3_RESERVED: &[&str] = &["z"];
 
 pub struct ZodV3Generator;
 
@@ -35,6 +40,14 @@ fn json_shape_to_zod(shape: &JsonShape) -> String {
 }
 
 pub fn zod_type(sql_type: &SqlType, overrides: &Overrides) -> String {
+    zod_type_with_enums(sql_type, overrides, &HashMap::new())
+}
+
+fn zod_type_with_enums(
+    sql_type: &SqlType,
+    overrides: &Overrides,
+    enum_names: &HashMap<String, String>,
+) -> String {
     // Check overrides first
     if let Some(override_type) = overrides.get(&sql_type.normalized) {
         return match override_type.as_str() {
@@ -47,7 +60,11 @@ pub fn zod_type(sql_type: &SqlType, overrides: &Overrides) -> String {
 
     // Inline @enum annotation takes precedence
     if let Some(enum_values) = &sql_type.enum_values {
-        let literals = enum_values
+        let deduped = dedup_values(enum_values);
+        if deduped.is_empty() {
+            return "z.never()".to_string();
+        }
+        let literals = deduped
             .iter()
             .map(|v| format!("\"{}\"", escape_string(v)))
             .collect::<Vec<_>>()
@@ -62,7 +79,10 @@ pub fn zod_type(sql_type: &SqlType, overrides: &Overrides) -> String {
 
     // Array type
     if let Some(element_type) = &sql_type.element_type {
-        return format!("z.array({})", zod_type(element_type, overrides));
+        return format!(
+            "z.array({})",
+            zod_type_with_enums(element_type, overrides, enum_names)
+        );
     }
 
     match &sql_type.category {
@@ -76,7 +96,10 @@ pub fn zod_type(sql_type: &SqlType, overrides: &Overrides) -> String {
         SqlTypeCategory::Binary => "z.instanceof(Uint8Array)".to_string(),
         SqlTypeCategory::Enum => {
             if let Some(enum_name) = &sql_type.enum_name {
-                pascal_case(enum_name)
+                enum_names
+                    .get(&enum_name.to_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| safe_pascal_type_base(enum_name))
             } else {
                 "z.string()".to_string()
             }
@@ -86,7 +109,15 @@ pub fn zod_type(sql_type: &SqlType, overrides: &Overrides) -> String {
 }
 
 pub fn select_column(col: &ColumnDef, overrides: &Overrides) -> String {
-    let base = zod_type(&col.sql_type, overrides);
+    select_column_with_enums(col, overrides, &HashMap::new())
+}
+
+fn select_column_with_enums(
+    col: &ColumnDef,
+    overrides: &Overrides,
+    enum_names: &HashMap<String, String>,
+) -> String {
+    let base = zod_type_with_enums(&col.sql_type, overrides, enum_names);
     if col.nullable {
         format!("{}.nullable()", base)
     } else {
@@ -95,7 +126,15 @@ pub fn select_column(col: &ColumnDef, overrides: &Overrides) -> String {
 }
 
 pub fn insert_column(col: &ColumnDef, overrides: &Overrides) -> String {
-    let base = zod_type(&col.sql_type, overrides);
+    insert_column_with_enums(col, overrides, &HashMap::new())
+}
+
+fn insert_column_with_enums(
+    col: &ColumnDef,
+    overrides: &Overrides,
+    enum_names: &HashMap<String, String>,
+) -> String {
+    let base = zod_type_with_enums(&col.sql_type, overrides, enum_names);
     if col.has_default {
         if col.nullable {
             format!("{}.nullable().optional()", base)
@@ -112,7 +151,8 @@ pub fn insert_column(col: &ColumnDef, overrides: &Overrides) -> String {
 fn object_body(
     columns: &[ColumnDef],
     overrides: &Overrides,
-    mapper: fn(&ColumnDef, &Overrides) -> String,
+    enum_names: &HashMap<String, String>,
+    mapper: fn(&ColumnDef, &Overrides, &HashMap<String, String>) -> String,
 ) -> String {
     let fields = columns
         .iter()
@@ -120,7 +160,7 @@ fn object_body(
             format!(
                 "  \"{}\": {}",
                 escape_string(&col.name),
-                mapper(col, overrides)
+                mapper(col, overrides, enum_names)
             )
         })
         .collect::<Vec<_>>()
@@ -134,26 +174,46 @@ fn generate_imports() -> String {
     "import { z } from \"zod\";".to_string()
 }
 
-fn generate_enum_schema(enum_def: &EnumDef) -> String {
-    let name = pascal_case(&enum_def.name);
-    let literals = enum_def
-        .values
+fn generate_enum_schema(enum_def: &EnumDef, resolved_name: &str) -> String {
+    let deduped = dedup_values(&enum_def.values);
+    if deduped.is_empty() {
+        return format!("export const {} = z.never();", resolved_name);
+    }
+    let literals = deduped
         .iter()
         .map(|v| format!("\"{}\"", escape_string(v)))
         .collect::<Vec<_>>()
         .join(", ");
-    format!("export const {} = z.enum([{}]);", name, literals)
+    format!("export const {} = z.enum([{}]);", resolved_name, literals)
 }
 
-fn generate_select_schema(table: &crate::ir::TableDef, overrides: &Overrides) -> String {
+fn generate_select_schema(
+    table: &crate::ir::TableDef,
+    overrides: &Overrides,
+    enum_names: &HashMap<String, String>,
+) -> String {
     let name = format!("Select{}", pascal_case(&table.name));
-    let body = object_body(&table.columns, overrides, select_column);
+    let body = object_body(
+        &table.columns,
+        overrides,
+        enum_names,
+        select_column_with_enums,
+    );
     format!("export const {} = z.object({});", name, body)
 }
 
-fn generate_insert_schema(table: &crate::ir::TableDef, overrides: &Overrides) -> String {
+fn generate_insert_schema(
+    table: &crate::ir::TableDef,
+    overrides: &Overrides,
+    enum_names: &HashMap<String, String>,
+) -> String {
     let name = format!("Insert{}", pascal_case(&table.name));
-    let body = object_body(&table.columns, overrides, insert_column);
+    let body = object_body(
+        &table.columns,
+        overrides,
+        enum_names,
+        insert_column_with_enums,
+    );
     format!("export const {} = z.object({});", name, body)
 }
 
@@ -167,16 +227,25 @@ fn generate_type_alias(name: &str, schema_var_name: &str) -> String {
 impl ZodV3Generator {
     pub fn generate_schema_file(&self, ir: &SqlcxIR, overrides: &Overrides) -> String {
         let mut parts: Vec<String> = Vec::new();
+        let table_names = ir.tables.iter().flat_map(|t| {
+            let p = pascal_case(&t.name);
+            [format!("Select{p}"), format!("Insert{p}")]
+        });
+        let enum_names = resolve_standalone_enum_names(ir, ZOD_V3_RESERVED, table_names);
 
         parts.push(generate_imports());
 
         for enum_def in &ir.enums {
-            parts.push(generate_enum_schema(enum_def));
+            let resolved = enum_names
+                .get(&enum_def.name.to_lowercase())
+                .map(String::as_str)
+                .unwrap_or(&enum_def.name);
+            parts.push(generate_enum_schema(enum_def, resolved));
         }
 
         for table in &ir.tables {
-            parts.push(generate_select_schema(table, overrides));
-            parts.push(generate_insert_schema(table, overrides));
+            parts.push(generate_select_schema(table, overrides, &enum_names));
+            parts.push(generate_insert_schema(table, overrides, &enum_names));
         }
 
         for table in &ir.tables {
@@ -187,8 +256,11 @@ impl ZodV3Generator {
         }
 
         for enum_def in &ir.enums {
-            let name = pascal_case(&enum_def.name);
-            parts.push(generate_type_alias(&name, &name));
+            let resolved = enum_names
+                .get(&enum_def.name.to_lowercase())
+                .map(String::as_str)
+                .unwrap_or(&enum_def.name);
+            parts.push(generate_type_alias(resolved, resolved));
         }
 
         parts.join("\n\n") + "\n"

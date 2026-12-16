@@ -1,9 +1,14 @@
 use crate::error::Result;
+use crate::generator::enums::{dedup_values, resolve_all_enum_names, sanitize_pascal_variants};
 use crate::generator::keywords::escape_go_exported_ident;
 use crate::generator::{GeneratedFile, SchemaGenerator, find_type_override};
 use crate::ir::{ColumnDef, Overrides, SqlType, SqlTypeCategory, SqlcxIR};
-use crate::utils::pascal_case;
-use std::collections::BTreeSet;
+use crate::utils::{escape_string, pascal_case};
+use std::collections::{BTreeSet, HashMap};
+
+const GO_ENUM_RESERVED: &[&str] = &[
+    "String", "Error", "Bool", "Int", "Int64", "Float64", "Byte", "Rune", "Any", "Queries", "DBTX",
+];
 
 pub struct GoStructGenerator;
 
@@ -48,6 +53,67 @@ fn go_type(sql_type: &SqlType, overrides: &Overrides) -> String {
     }
 }
 
+/// Map a SQL type to a Go type string (non-nullable), resolving standalone and inline enums.
+fn go_model_type(
+    table_name: &str,
+    col_name: &str,
+    sql_type: &SqlType,
+    overrides: &Overrides,
+    standalone_enums: &HashMap<String, String>,
+    inline_enums: &HashMap<(String, String), String>,
+) -> String {
+    if find_type_override(sql_type, overrides).is_some() {
+        return go_type(sql_type, overrides);
+    }
+    if let Some(elem) = &sql_type.element_type {
+        return format!(
+            "[]{}",
+            go_model_type(
+                table_name,
+                col_name,
+                elem,
+                overrides,
+                standalone_enums,
+                inline_enums,
+            )
+        );
+    }
+    if sql_type.category == SqlTypeCategory::Enum {
+        if let Some(enum_name) = &sql_type.enum_name
+            && let Some(resolved) = standalone_enums.get(&enum_name.to_lowercase())
+        {
+            return resolved.clone();
+        }
+        if let Some(resolved) = inline_enums.get(&(table_name.to_string(), col_name.to_string())) {
+            return resolved.clone();
+        }
+    }
+    go_type(sql_type, overrides)
+}
+
+fn nullable_go_model_type(
+    table_name: &str,
+    col_name: &str,
+    sql_type: &SqlType,
+    overrides: &Overrides,
+    standalone_enums: &HashMap<String, String>,
+    inline_enums: &HashMap<(String, String), String>,
+) -> String {
+    let base = go_model_type(
+        table_name,
+        col_name,
+        sql_type,
+        overrides,
+        standalone_enums,
+        inline_enums,
+    );
+    if base.starts_with('*') {
+        base
+    } else {
+        format!("*{}", base)
+    }
+}
+
 /// Wrap a Go type for nullable columns (pointer type).
 fn nullable_go_type(sql_type: &SqlType, overrides: &Overrides) -> String {
     let base = go_type(sql_type, overrides);
@@ -85,25 +151,77 @@ fn format_imports(imports: &BTreeSet<String>) -> String {
     format!("import (\n{}\n)\n", lines.join("\n"))
 }
 
-// ── Struct generation ─────────────────────────────────────────────────────────
+// ── Enum & struct generation ──────────────────────────────────────────────────
+
+fn generate_go_enum(type_name: &str, raw_values: &[String]) -> String {
+    let values = dedup_values(raw_values);
+    if values.is_empty() {
+        return format!(
+            "type {type_name} string\n\nfunc (e {type_name}) Valid() bool {{\n\treturn false\n}}"
+        );
+    }
+
+    let variants = sanitize_pascal_variants(&values, &[]);
+    let const_names: Vec<String> = variants.iter().map(|v| format!("{type_name}{v}")).collect();
+    let max_len = const_names.iter().map(|s| s.len()).max().unwrap_or(0);
+
+    let const_lines: Vec<String> = const_names
+        .iter()
+        .zip(values.iter())
+        .map(|(cname, raw)| {
+            let pad = " ".repeat(max_len.saturating_sub(cname.len()) + 1);
+            format!("\t{cname}{pad}{type_name} = \"{}\"", escape_string(raw))
+        })
+        .collect();
+
+    format!(
+        "type {type_name} string\n\nconst (\n{}\n)\n\nfunc (e {type_name}) Valid() bool {{\n\tswitch e {{\n\tcase {}:\n\t\treturn true\n\tdefault:\n\t\treturn false\n\t}}\n}}",
+        const_lines.join("\n"),
+        const_names.join(", ")
+    )
+}
 
 fn generate_select_struct(
     table_name: &str,
     columns: &[ColumnDef],
     overrides: &Overrides,
+    standalone_enums: &HashMap<String, String>,
+    inline_enums: &HashMap<(String, String), String>,
 ) -> String {
     let struct_name = escape_go_exported_ident(&pascal_case(table_name));
-    let fields: Vec<String> = columns
+    let resolved_types: Vec<String> = columns
         .iter()
         .map(|col| {
-            let field_name = escape_go_exported_ident(&pascal_case(&col.name));
-            let field_type = if col.nullable {
-                nullable_go_type(&col.sql_type, overrides)
+            if col.nullable {
+                nullable_go_model_type(
+                    table_name,
+                    &col.name,
+                    &col.sql_type,
+                    overrides,
+                    standalone_enums,
+                    inline_enums,
+                )
             } else {
-                go_type(&col.sql_type, overrides)
-            };
+                go_model_type(
+                    table_name,
+                    &col.name,
+                    &col.sql_type,
+                    overrides,
+                    standalone_enums,
+                    inline_enums,
+                )
+            }
+        })
+        .collect();
+    let max_type_len = resolved_types.iter().map(|s| s.len()).max().unwrap_or(0);
+
+    let fields: Vec<String> = columns
+        .iter()
+        .zip(resolved_types.iter())
+        .map(|(col, field_type)| {
+            let field_name = escape_go_exported_ident(&pascal_case(&col.name));
             let pad = compute_padding(&field_name, columns, false);
-            let type_pad = compute_type_padding(&field_type, columns, overrides);
+            let type_pad = " ".repeat(max_type_len.saturating_sub(field_type.len()) + 1);
             format!(
                 "\t{}{}{}{}`db:\"{}\" json:\"{}\"`",
                 field_name, pad, field_type, type_pad, col.name, col.name,
@@ -117,6 +235,8 @@ fn generate_insert_struct(
     table_name: &str,
     columns: &[ColumnDef],
     overrides: &Overrides,
+    standalone_enums: &HashMap<String, String>,
+    inline_enums: &HashMap<(String, String), String>,
 ) -> String {
     // Filter to only insertable columns: skip PK with default and auto-timestamps
     let insertable: Vec<&ColumnDef> = columns
@@ -125,18 +245,40 @@ fn generate_insert_struct(
         .filter(|col| !(col.has_default && col.name == "created_at"))
         .collect();
 
+    let resolved_types: Vec<String> = insertable
+        .iter()
+        .map(|col| {
+            if col.nullable || col.has_default {
+                nullable_go_model_type(
+                    table_name,
+                    &col.name,
+                    &col.sql_type,
+                    overrides,
+                    standalone_enums,
+                    inline_enums,
+                )
+            } else {
+                go_model_type(
+                    table_name,
+                    &col.name,
+                    &col.sql_type,
+                    overrides,
+                    standalone_enums,
+                    inline_enums,
+                )
+            }
+        })
+        .collect();
+    let max_type_len = resolved_types.iter().map(|s| s.len()).max().unwrap_or(0);
+
     let struct_name = format!("Insert{}", pascal_case(table_name));
     let fields: Vec<String> = insertable
         .iter()
-        .map(|col| {
+        .zip(resolved_types.iter())
+        .map(|(col, field_type)| {
             let field_name = escape_go_exported_ident(&pascal_case(&col.name));
-            let field_type = if col.nullable || col.has_default {
-                nullable_go_type(&col.sql_type, overrides)
-            } else {
-                go_type(&col.sql_type, overrides)
-            };
             let pad = compute_padding_refs(&field_name, &insertable);
-            let type_pad = compute_type_padding_refs(&field_type, &insertable, overrides);
+            let type_pad = " ".repeat(max_type_len.saturating_sub(field_type.len()) + 1);
             format!(
                 "\t{}{}{}{}`db:\"{}\" json:\"{}\"`",
                 field_name, pad, field_type, type_pad, col.name, col.name,
@@ -172,48 +314,20 @@ fn compute_padding_refs(field_name: &str, columns: &[&ColumnDef]) -> String {
     " ".repeat(pad)
 }
 
-/// Compute type padding for struct tag alignment.
-fn compute_type_padding(field_type: &str, columns: &[ColumnDef], overrides: &Overrides) -> String {
-    let max_len = columns
-        .iter()
-        .map(|c| {
-            if c.nullable {
-                nullable_go_type(&c.sql_type, overrides).len()
-            } else {
-                go_type(&c.sql_type, overrides).len()
-            }
-        })
-        .max()
-        .unwrap_or(0);
-    let pad = max_len.saturating_sub(field_type.len()) + 1;
-    " ".repeat(pad)
-}
-
-fn compute_type_padding_refs(
-    field_type: &str,
-    columns: &[&ColumnDef],
-    overrides: &Overrides,
-) -> String {
-    let max_len = columns
-        .iter()
-        .map(|c| {
-            if c.nullable || c.has_default {
-                nullable_go_type(&c.sql_type, overrides).len()
-            } else {
-                go_type(&c.sql_type, overrides).len()
-            }
-        })
-        .max()
-        .unwrap_or(0);
-    let pad = max_len.saturating_sub(field_type.len()) + 1;
-    " ".repeat(pad)
-}
-
 // ── Generator ─────────────────────────────────────────────────────────────────
 
 impl GoStructGenerator {
     pub fn generate_models_file(&self, ir: &SqlcxIR, overrides: &Overrides) -> String {
         let mut parts: Vec<String> = Vec::new();
+        let table_names = ir.tables.iter().flat_map(|t| {
+            let sel = escape_go_exported_ident(&pascal_case(&t.name));
+            let ins = format!("Insert{}", pascal_case(&t.name));
+            [sel, ins]
+        });
+        let resolved_enums = resolve_all_enum_names(ir, overrides, GO_ENUM_RESERVED, table_names);
+        let standalone_enums = resolved_enums.standalone;
+        let inline_enums = resolved_enums.inline_map;
+        let inline_specs = resolved_enums.inline_specs;
 
         parts.push("// Code generated by sqlcx. DO NOT EDIT.".to_string());
         parts.push("package db".to_string());
@@ -229,16 +343,33 @@ impl GoStructGenerator {
             parts.push(imports_str);
         }
 
+        // Standalone CREATE TYPE ... AS ENUM definitions
+        for enum_def in &ir.enums {
+            let key = enum_def.name.to_lowercase();
+            if let Some(type_name) = standalone_enums.get(&key) {
+                parts.push(generate_go_enum(type_name, &enum_def.values));
+            }
+        }
+
+        // Inline column @enum(...) and MySQL ENUM(...) definitions
+        for spec in &inline_specs {
+            parts.push(generate_go_enum(&spec.type_name, &spec.values));
+        }
+
         for table in &ir.tables {
             parts.push(generate_select_struct(
                 &table.name,
                 &table.columns,
                 overrides,
+                &standalone_enums,
+                &inline_enums,
             ));
             parts.push(generate_insert_struct(
                 &table.name,
                 &table.columns,
                 overrides,
+                &standalone_enums,
+                &inline_enums,
             ));
         }
 

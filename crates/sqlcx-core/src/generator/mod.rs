@@ -1,3 +1,4 @@
+pub mod enums;
 pub mod go;
 pub mod keywords;
 pub mod placeholders;

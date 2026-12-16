@@ -1,9 +1,34 @@
+use std::collections::{BTreeSet, HashMap};
+
 use crate::error::Result;
+use crate::generator::enums::{
+    dedup_values, resolve_standalone_enum_names, safe_pascal_type_base, sanitize_screaming_variants,
+};
 use crate::generator::keywords::{escape_python_ident, escape_python_type_ident};
 use crate::generator::{GeneratedFile, SchemaGenerator};
 use crate::ir::{ColumnDef, EnumDef, JsonShape, Overrides, SqlType, SqlTypeCategory, SqlcxIR};
 use crate::utils::{escape_string, pascal_case};
-use std::collections::BTreeSet;
+
+const PYDANTIC_ENUM_RESERVED: &[&str] = &[
+    "BaseModel",
+    "ConfigDict",
+    "Field",
+    "Enum",
+    "Any",
+    "Literal",
+    "datetime",
+    "date",
+    "time",
+    "None",
+    "True",
+    "False",
+];
+
+const PYTHON_VARIANT_RESERVED: &[&str] = &[
+    "FALSE", "TRUE", "NONE", "AND", "OR", "NOT", "IS", "IN", "IF", "ELSE", "FOR", "WHILE", "CLASS",
+    "DEF", "RETURN", "IMPORT", "FROM", "AS", "WITH", "YIELD", "BREAK", "CONTINUE", "PASS", "RAISE",
+    "TRY", "EXCEPT", "FINALLY",
+];
 
 pub struct PydanticGenerator;
 
@@ -24,7 +49,16 @@ fn json_shape_to_python(shape: &JsonShape) -> String {
     }
 }
 
+#[cfg(test)]
 fn python_type(sql_type: &SqlType, overrides: &Overrides) -> String {
+    python_type_with_enums(sql_type, overrides, &HashMap::new())
+}
+
+fn python_type_with_enums(
+    sql_type: &SqlType,
+    overrides: &Overrides,
+    enum_names: &HashMap<String, String>,
+) -> String {
     // Check overrides first
     if let Some(override_type) = overrides.get(&sql_type.normalized) {
         return match override_type.as_str() {
@@ -38,7 +72,11 @@ fn python_type(sql_type: &SqlType, overrides: &Overrides) -> String {
 
     // Inline @enum annotation
     if let Some(enum_values) = &sql_type.enum_values {
-        let literals = enum_values
+        let deduped = dedup_values(enum_values);
+        if deduped.is_empty() {
+            return "str".to_string();
+        }
+        let literals = deduped
             .iter()
             .map(|v| format!("\"{}\"", escape_string(v)))
             .collect::<Vec<_>>()
@@ -53,7 +91,10 @@ fn python_type(sql_type: &SqlType, overrides: &Overrides) -> String {
 
     // Array type
     if let Some(element_type) = &sql_type.element_type {
-        return format!("list[{}]", python_type(element_type, overrides));
+        return format!(
+            "list[{}]",
+            python_type_with_enums(element_type, overrides, enum_names)
+        );
     }
 
     match &sql_type.category {
@@ -86,7 +127,10 @@ fn python_type(sql_type: &SqlType, overrides: &Overrides) -> String {
         SqlTypeCategory::Binary => "bytes".to_string(),
         SqlTypeCategory::Enum => {
             if let Some(enum_name) = &sql_type.enum_name {
-                pascal_case(enum_name)
+                enum_names
+                    .get(&enum_name.to_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| escape_python_type_ident(&safe_pascal_type_base(enum_name)))
             } else {
                 "str".to_string()
             }
@@ -95,8 +139,12 @@ fn python_type(sql_type: &SqlType, overrides: &Overrides) -> String {
     }
 }
 
-fn select_field(col: &ColumnDef, overrides: &Overrides) -> String {
-    let base = python_type(&col.sql_type, overrides);
+fn select_field(
+    col: &ColumnDef,
+    overrides: &Overrides,
+    enum_names: &HashMap<String, String>,
+) -> String {
+    let base = python_type_with_enums(&col.sql_type, overrides, enum_names);
     let field_name = escape_python_ident(&col.name);
     let needs_alias = field_name != col.name;
     let ty = if col.nullable {
@@ -114,8 +162,12 @@ fn select_field(col: &ColumnDef, overrides: &Overrides) -> String {
     }
 }
 
-fn insert_field(col: &ColumnDef, overrides: &Overrides) -> String {
-    let base = python_type(&col.sql_type, overrides);
+fn insert_field(
+    col: &ColumnDef,
+    overrides: &Overrides,
+    enum_names: &HashMap<String, String>,
+) -> String {
+    let base = python_type_with_enums(&col.sql_type, overrides, enum_names);
     let field_name = escape_python_ident(&col.name);
     let needs_alias = field_name != col.name;
     if col.has_default || col.nullable {
@@ -220,7 +272,7 @@ fn collect_type_imports(
         return;
     }
 
-    if sql_type.enum_values.is_some() {
+    if sql_type.enum_values.as_ref().is_some_and(|v| !v.is_empty()) {
         *needs_literal = true;
         return;
     }
@@ -264,45 +316,40 @@ fn collect_type_imports(
 // ── Generator ─────────────────────────────────────────────────────────────────
 
 /// Sanitize an enum value into a valid Python identifier.
-/// "in-progress" → "IN_PROGRESS", "class" → "CLASS_"
+/// "in-progress" -> "IN_PROGRESS", "class" -> "CLASS_"
+#[cfg(test)]
 fn sanitize_variant(v: &str) -> String {
-    let upper = v.to_uppercase().replace(['-', ' '], "_");
-    // Prefix with underscore if starts with digit
-    let safe = if upper.starts_with(|c: char| c.is_ascii_digit()) {
-        format!("_{}", upper)
-    } else {
-        upper
-    };
-    // Append underscore if it's a Python keyword
-    match safe.as_str() {
-        "FALSE" | "TRUE" | "NONE" | "AND" | "OR" | "NOT" | "IS" | "IN" | "IF" | "ELSE" | "FOR"
-        | "WHILE" | "CLASS" | "DEF" | "RETURN" | "IMPORT" | "FROM" | "AS" | "WITH" | "YIELD"
-        | "BREAK" | "CONTINUE" | "PASS" | "RAISE" | "TRY" | "EXCEPT" | "FINALLY" => {
-            format!("{}_", safe)
-        }
-        _ => safe,
-    }
+    sanitize_screaming_variants(&[v.to_string()], PYTHON_VARIANT_RESERVED)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "EMPTY".to_string())
 }
 
-fn generate_enum(enum_def: &EnumDef) -> String {
-    let name = escape_python_type_ident(&pascal_case(&enum_def.name));
-    let variants: Vec<String> = enum_def
-        .values
+fn generate_enum(enum_def: &EnumDef, resolved_name: &str) -> String {
+    let name = escape_python_type_ident(resolved_name);
+    let deduped = dedup_values(&enum_def.values);
+    if deduped.is_empty() {
+        return format!("class {}(str, Enum):\n    pass", name);
+    }
+    let variant_names = sanitize_screaming_variants(&deduped, PYTHON_VARIANT_RESERVED);
+    let variants: Vec<String> = deduped
         .iter()
-        .map(|v| {
-            let variant_name = sanitize_variant(v);
-            format!("    {} = \"{}\"", variant_name, escape_string(v))
-        })
+        .zip(variant_names.iter())
+        .map(|(v, variant_name)| format!("    {} = \"{}\"", variant_name, escape_string(v)))
         .collect();
     format!("class {}(str, Enum):\n{}", name, variants.join("\n"))
 }
 
-fn generate_select_model(table: &crate::ir::TableDef, overrides: &Overrides) -> String {
+fn generate_select_model(
+    table: &crate::ir::TableDef,
+    overrides: &Overrides,
+    enum_names: &HashMap<String, String>,
+) -> String {
     let name = format!("Select{}", pascal_case(&table.name));
     let fields: Vec<String> = table
         .columns
         .iter()
-        .map(|col| select_field(col, overrides))
+        .map(|col| select_field(col, overrides, enum_names))
         .collect();
     let config_line = if table_has_escaped_field(table) {
         "    model_config = ConfigDict(from_attributes=True, populate_by_name=True)"
@@ -317,7 +364,11 @@ fn generate_select_model(table: &crate::ir::TableDef, overrides: &Overrides) -> 
     )
 }
 
-fn generate_insert_model(table: &crate::ir::TableDef, overrides: &Overrides) -> String {
+fn generate_insert_model(
+    table: &crate::ir::TableDef,
+    overrides: &Overrides,
+    enum_names: &HashMap<String, String>,
+) -> String {
     let name = format!("Insert{}", pascal_case(&table.name));
 
     // Required fields first, optional fields last (Python syntax)
@@ -325,7 +376,7 @@ fn generate_insert_model(table: &crate::ir::TableDef, overrides: &Overrides) -> 
     let mut optional: Vec<String> = Vec::new();
 
     for col in &table.columns {
-        let field = insert_field(col, overrides);
+        let field = insert_field(col, overrides, enum_names);
         if col.has_default || col.nullable {
             optional.push(field);
         } else {
@@ -352,6 +403,11 @@ fn generate_insert_model(table: &crate::ir::TableDef, overrides: &Overrides) -> 
 impl PydanticGenerator {
     pub fn generate_models_file(&self, ir: &SqlcxIR, overrides: &Overrides) -> String {
         let mut parts: Vec<String> = Vec::new();
+        let table_names = ir.tables.iter().flat_map(|t| {
+            let p = pascal_case(&t.name);
+            [format!("Select{p}"), format!("Insert{p}")]
+        });
+        let enum_names = resolve_standalone_enum_names(ir, PYDANTIC_ENUM_RESERVED, table_names);
 
         parts.push("# Code generated by sqlcx. DO NOT EDIT.".to_string());
 
@@ -361,13 +417,17 @@ impl PydanticGenerator {
 
         // Enums
         for enum_def in &ir.enums {
-            parts.push(generate_enum(enum_def));
+            let resolved = enum_names
+                .get(&enum_def.name.to_lowercase())
+                .map(String::as_str)
+                .unwrap_or(&enum_def.name);
+            parts.push(generate_enum(enum_def, resolved));
         }
 
         // Models
         for table in &ir.tables {
-            parts.push(generate_select_model(table, overrides));
-            parts.push(generate_insert_model(table, overrides));
+            parts.push(generate_select_model(table, overrides, &enum_names));
+            parts.push(generate_insert_model(table, overrides, &enum_names));
         }
 
         parts.join("\n\n") + "\n"
@@ -438,7 +498,7 @@ mod tests {
             nullable: true,
             has_default: false,
         };
-        let result = select_field(&col, &HashMap::new());
+        let result = select_field(&col, &HashMap::new(), &HashMap::new());
         assert_eq!(result, "    bio: str | None");
     }
 
@@ -460,7 +520,7 @@ mod tests {
             nullable: false,
             has_default: true,
         };
-        let result = insert_field(&col, &HashMap::new());
+        let result = insert_field(&col, &HashMap::new(), &HashMap::new());
         assert_eq!(result, "    status: str | None = None");
     }
 

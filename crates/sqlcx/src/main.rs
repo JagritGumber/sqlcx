@@ -9,8 +9,8 @@ use sqlcx_core::config::SqlcxConfig;
 #[cfg(feature = "migrate")]
 use sqlcx_core::config::load_config;
 use sqlcx_orm::{
-    PipelineMode, diff_schema_paths, format_sql_paths, inspect_project, lint_project,
-    run_pipeline_with_mode, stats_project,
+    PipelineMode, diff_schema_paths, format_sql_paths, graph_project, inspect_project,
+    lint_project, run_pipeline_with_mode, stats_project,
 };
 
 #[derive(Parser)]
@@ -87,6 +87,15 @@ enum Commands {
         /// Output structured JSON format report to stdout
         #[arg(long)]
         json: bool,
+    },
+    /// Trace offline table foreign keys, view dependencies, and query read/write lineage
+    Graph {
+        /// Output structured JSON lineage graph to stdout
+        #[arg(long, conflicts_with = "mermaid")]
+        json: bool,
+        /// Output Mermaid flowchart LR diagram to stdout
+        #[arg(long, conflicts_with = "json")]
+        mermaid: bool,
     },
     /// Scaffold a new sqlcx project
     Init,
@@ -206,6 +215,18 @@ fn run(cli: Cli) -> sqlcx_core::error::Result<()> {
                     "formatting check failed: {} file(s) need formatting",
                     report.changed_files
                 )));
+            }
+            Ok(())
+        }
+        Commands::Graph { json, mermaid } => {
+            let cwd = std::env::current_dir()?;
+            let graph = graph_project(&cwd)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&graph)?);
+            } else if mermaid {
+                print!("{}", graph.format_mermaid());
+            } else {
+                print!("{}", graph.format_human());
             }
             Ok(())
         }

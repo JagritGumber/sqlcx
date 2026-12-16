@@ -4,6 +4,7 @@ pub mod config;
 pub mod error;
 pub mod formatter;
 pub mod generator;
+pub mod graph;
 pub mod ir;
 pub mod linter;
 #[cfg(feature = "migrate")]

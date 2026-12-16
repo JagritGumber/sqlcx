@@ -7,6 +7,7 @@ use sqlcx_core::{
     error::SqlcxError,
     formatter::{FormatFileResult, FormatReport, format_sql_file},
     generator::{GeneratedFile, resolve_language},
+    graph::{LineageGraph, graph_sql},
     ir::{ColumnDef, EnumDef, ParamDef, QueryCommand, SqlcxIR, TableDef},
     linter::{LintReport, LintRule, lint_sql},
     parser::resolve_parser,
@@ -683,6 +684,80 @@ fn load_schema_sql_from_path(path: &Path) -> sqlcx_core::error::Result<String> {
         combined.push_str(&content);
     }
     Ok(combined)
+}
+
+/// Build an offline schema and query lineage graph for the project in `cwd` (zero disk writes).
+pub fn graph_project(cwd: &Path) -> sqlcx_core::error::Result<LineageGraph> {
+    let config = load_config(cwd)?;
+    validate_config(&config)?;
+
+    let sql_dir = resolve_path(cwd, &config.sql);
+    if !sql_dir.exists() {
+        return Err(SqlcxError::ConfigInvalid(format!(
+            "SQL directory does not exist: {}",
+            sql_dir.display()
+        )));
+    }
+    if !sql_dir.is_dir() {
+        return Err(SqlcxError::ConfigInvalid(format!(
+            "SQL path is not a directory: {}",
+            sql_dir.display()
+        )));
+    }
+
+    let sql_dir_canon = std::fs::canonicalize(&sql_dir).unwrap_or_else(|_| sql_dir.clone());
+    let mut excluded_dirs = Vec::new();
+    let default_migrations = sql_dir_canon.join("migrations");
+    if default_migrations.exists() {
+        excluded_dirs
+            .push(std::fs::canonicalize(&default_migrations).unwrap_or(default_migrations));
+    }
+    if let Some(mig) = &config.migrate {
+        let mig_dir = resolve_path(cwd, &mig.dir);
+        if mig_dir.exists() {
+            excluded_dirs.push(std::fs::canonicalize(&mig_dir).unwrap_or(mig_dir));
+        }
+    }
+
+    let all_sql = collect_sql_files(&sql_dir_canon, &excluded_dirs)?;
+    if all_sql.is_empty() {
+        return Err(SqlcxError::ConfigInvalid(format!(
+            "no .sql files found in {}",
+            sql_dir.display()
+        )));
+    }
+
+    let sql_file_structs: Vec<SqlFile> = all_sql
+        .iter()
+        .map(|p| -> sqlcx_core::error::Result<SqlFile> {
+            Ok(SqlFile {
+                path: p.to_string_lossy().into_owned(),
+                content: std::fs::read_to_string(p)?,
+            })
+        })
+        .collect::<sqlcx_core::error::Result<Vec<_>>>()?;
+
+    let queries_dir = sql_dir_canon.join("queries");
+    let (schema_files, query_files) = partition_sql_files(&queries_dir, &sql_file_structs);
+
+    let mut combined_schema = String::new();
+    for path in &schema_files {
+        let content = std::fs::read_to_string(path)?;
+        if !combined_schema.is_empty() {
+            combined_schema.push_str("\n\n");
+        }
+        combined_schema.push_str(&content);
+    }
+
+    let cwd_canon = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let mut query_sources = Vec::with_capacity(query_files.len());
+    for path in &query_files {
+        let content = std::fs::read_to_string(path)?;
+        let rel = display_relative_path(&cwd_canon, &path.to_string_lossy());
+        query_sources.push((rel, content));
+    }
+
+    graph_sql(&config.parser, &combined_schema, &query_sources)
 }
 
 /// Format SQL files in place (or verify formatting in `--check` mode without disk writes).

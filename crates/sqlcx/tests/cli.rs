@@ -1877,3 +1877,120 @@ fn cli_fmt_formats_and_check_enforces_ci_idempotence() {
         "-- name: Ping :one\nSELECT 1;\n"
     );
 }
+
+#[test]
+fn cli_graph_outputs_human_json_and_mermaid_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let sql_dir = dir.path().join("sql");
+    std::fs::create_dir_all(sql_dir.join("queries")).unwrap();
+    std::fs::write(
+        dir.path().join("sqlcx.toml"),
+        "sql = './sql'\nparser = \"postgres\"\n\n[[targets]]\nlanguage = \"typescript\"\nout = './src/db'\nschema = \"typebox\"\ndriver = \"pg\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        sql_dir.join("schema.sql"),
+        r#"
+CREATE TABLE orgs (
+  id SERIAL PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  org_id INTEGER NOT NULL REFERENCES orgs(id),
+  email TEXT NOT NULL UNIQUE
+);
+
+CREATE VIEW org_users AS
+SELECT u.id, u.email, o.slug AS org_slug
+FROM users u
+INNER JOIN orgs o ON o.id = u.org_id;
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        sql_dir.join("queries/users.sql"),
+        r#"
+-- name: ListOrgUsers :many
+SELECT id, email, org_slug FROM org_users WHERE org_slug = $1;
+
+-- name: CreateUser :one
+INSERT INTO users (org_id, email) VALUES ($1, $2) RETURNING id, email;
+"#,
+    )
+    .unwrap();
+
+    // 1. Default human output (zero disk writes)
+    let human_out = sqlcx_bin()
+        .arg("graph")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        human_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&human_out.stderr)
+    );
+    let human = String::from_utf8_lossy(&human_out.stdout);
+    assert!(
+        human.contains("2 table(s), 1 view(s), 0 materialized view(s), 2 query(s)"),
+        "{human}"
+    );
+    assert!(
+        human.contains("table:users -> table:orgs (org_id -> id)"),
+        "{human}"
+    );
+    assert!(
+        human.contains("query:ListOrgUsers reads view:org_users"),
+        "{human}"
+    );
+    assert!(
+        human.contains("query:CreateUser writes (insert) table:users"),
+        "{human}"
+    );
+    assert!(!dir.path().join(".sqlcx").exists());
+    assert!(!dir.path().join("src/db").exists());
+
+    // 2. JSON output
+    let json_out = sqlcx_bin()
+        .args(["graph", "--json"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(v["summary"]["tableCount"], 2);
+    assert_eq!(v["summary"]["viewCount"], 1);
+    assert_eq!(v["summary"]["queryCount"], 2);
+    assert_eq!(v["summary"]["foreignKeyEdgeCount"], 1);
+    assert_eq!(v["summary"]["viewDependencyEdgeCount"], 2);
+    assert_eq!(v["summary"]["queryReadEdgeCount"], 1);
+    assert_eq!(v["summary"]["queryWriteEdgeCount"], 1);
+
+    // 3. Mermaid output
+    let mermaid_out = sqlcx_bin()
+        .args(["graph", "--mermaid"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(mermaid_out.status.success());
+    let mermaid = String::from_utf8_lossy(&mermaid_out.stdout);
+    assert!(mermaid.starts_with("flowchart LR\n"), "{mermaid}");
+    assert!(
+        mermaid.contains("table_users -->|\"fk: org_id -> id\"| table_orgs"),
+        "{mermaid}"
+    );
+    assert!(
+        mermaid.contains("view_org_users -.->|\"depends_on\"| table_users"),
+        "{mermaid}"
+    );
+    assert!(
+        mermaid.contains("query_ListOrgUsers -->|\"reads\"| view_org_users"),
+        "{mermaid}"
+    );
+    assert!(
+        mermaid.contains("query_CreateUser ==>|\"writes (insert)\"| table_users"),
+        "{mermaid}"
+    );
+}

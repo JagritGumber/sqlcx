@@ -8,7 +8,10 @@ use schemars::schema_for;
 use sqlcx_core::config::SqlcxConfig;
 #[cfg(feature = "migrate")]
 use sqlcx_core::config::load_config;
-use sqlcx_orm::{PipelineMode, diff_schema_paths, inspect_project, run_pipeline_with_mode};
+use sqlcx_orm::{
+    PipelineMode, diff_schema_paths, inspect_project, lint_project, run_pipeline_with_mode,
+    stats_project,
+};
 
 #[derive(Parser)]
 #[command(
@@ -55,6 +58,24 @@ enum Commands {
         /// Fail with a non-zero exit code if destructive or breaking migration operations are detected
         #[arg(long)]
         check_destructive: bool,
+    },
+    /// Lint SQL queries and schema usage offline
+    Lint {
+        /// Output structured JSON lint report to stdout
+        #[arg(long)]
+        json: bool,
+        /// Treat warnings as errors (exit non-zero on any lint finding)
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Report offline schema, query, parameter, coverage, and target metrics
+    Stats {
+        /// Output structured JSON stats report to stdout
+        #[arg(long)]
+        json: bool,
+        /// Exit non-zero if unused schema items or lint issues are present
+        #[arg(long)]
+        strict: bool,
     },
     /// Scaffold a new sqlcx project
     Init,
@@ -123,6 +144,41 @@ fn run(cli: Cli) -> sqlcx_core::error::Result<()> {
                         analysis.destructive_count
                     )));
                 }
+            }
+            Ok(())
+        }
+        Commands::Lint { json, strict } => {
+            let cwd = std::env::current_dir()?;
+            let report = lint_project(&cwd)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.format_human());
+            }
+            if report.has_errors() || (strict && report.has_findings()) {
+                return Err(sqlcx_core::error::SqlcxError::ConfigInvalid(format!(
+                    "lint failed: {} error(s), {} warning(s)",
+                    report.summary.errors, report.summary.warnings
+                )));
+            }
+            Ok(())
+        }
+        Commands::Stats { json, strict } => {
+            let cwd = std::env::current_dir()?;
+            let report = stats_project(&cwd)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.format_human());
+            }
+            if strict && report.has_strict_issues() {
+                return Err(sqlcx_core::error::SqlcxError::ConfigInvalid(format!(
+                    "stats strict check failed: {} lint error(s), {} lint warning(s), {} unused table(s), {} unused column(s)",
+                    report.summary.lint_error_count,
+                    report.summary.lint_warning_count,
+                    report.summary.unused_table_count,
+                    report.summary.unused_column_count
+                )));
             }
             Ok(())
         }

@@ -13,6 +13,8 @@ fn cli_help() {
     assert!(stdout.contains("check"));
     assert!(stdout.contains("inspect"));
     assert!(stdout.contains("diff"));
+    assert!(stdout.contains("lint"));
+    assert!(stdout.contains("stats"));
     assert!(stdout.contains("init"));
     assert!(stdout.contains("schema"));
 }
@@ -1533,4 +1535,252 @@ CREATE TABLE users (
     assert!(stderr.contains("[drop_column]"), "{stderr}");
     assert!(stderr.contains("[type_narrowing]"), "{stderr}");
     assert!(stderr.contains("[not_null_without_default]"), "{stderr}");
+}
+
+#[test]
+fn cli_lint_human_json_and_strict_exit_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let sql_dir = dir.path().join("sql");
+    std::fs::create_dir_all(sql_dir.join("queries")).unwrap();
+    std::fs::write(
+        dir.path().join("sqlcx.toml"),
+        "sql = './sql'\nparser = \"postgres\"\n\n[[targets]]\nlanguage = \"typescript\"\nout = './src/db'\nschema = \"typebox\"\ndriver = \"pg\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        sql_dir.join("schema.sql"),
+        r#"
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL UNIQUE
+);
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        sql_dir.join("queries/users.sql"),
+        r#"
+-- name: GetUser :one
+SELECT id, name, email FROM users WHERE id = $1;
+"#,
+    )
+    .unwrap();
+
+    // 1. Clean project passes --strict and writes zero disk outputs
+    let clean = sqlcx_bin()
+        .args(["lint", "--strict"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        clean.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    assert!(String::from_utf8_lossy(&clean.stdout).contains("No lint issues found."));
+    assert!(!dir.path().join(".sqlcx").exists());
+    assert!(!dir.path().join("src/db").exists());
+
+    // 2. Warnings only (unused table + unused column): default exits 0, --strict exits 1
+    std::fs::write(
+        sql_dir.join("schema.sql"),
+        r#"
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL UNIQUE,
+  bio TEXT
+);
+CREATE TABLE unused_logs (
+  id SERIAL PRIMARY KEY,
+  msg TEXT NOT NULL
+);
+"#,
+    )
+    .unwrap();
+
+    let warn_default = sqlcx_bin()
+        .arg("lint")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(warn_default.status.success());
+    let warn_stdout = String::from_utf8_lossy(&warn_default.stdout);
+    assert!(warn_stdout.contains("unused_table"), "{warn_stdout}");
+    assert!(warn_stdout.contains("unused_column"), "{warn_stdout}");
+
+    let warn_strict = sqlcx_bin()
+        .args(["lint", "--json", "--strict"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!warn_strict.status.success());
+    let warn_json: serde_json::Value = serde_json::from_slice(&warn_strict.stdout).unwrap();
+    assert_eq!(warn_json["summary"]["errors"], 0);
+    assert_eq!(warn_json["summary"]["warnings"], 2);
+
+    // 3. Errors (missing WHERE + SELECT * across JOIN): fails even without --strict
+    std::fs::write(
+        sql_dir.join("queries/users.sql"),
+        r#"
+-- name: WipeUsers :exec
+DELETE FROM users;
+
+-- name: BadJoin :many
+SELECT * FROM users u INNER JOIN unused_logs l ON u.id = l.id;
+"#,
+    )
+    .unwrap();
+
+    let err_out = sqlcx_bin()
+        .args(["lint", "--json"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!err_out.status.success());
+    let err_json: serde_json::Value = serde_json::from_slice(&err_out.stdout).unwrap();
+    assert_eq!(err_json["summary"]["errors"], 2);
+    let rules: Vec<&str> = err_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["rule"].as_str())
+        .collect();
+    assert!(rules.contains(&"missing_where_clause"), "{rules:?}");
+    assert!(rules.contains(&"select_star_join"), "{rules:?}");
+}
+
+#[test]
+fn cli_stats_human_json_and_strict_exit_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let sql_dir = dir.path().join("sql");
+    std::fs::create_dir_all(sql_dir.join("queries")).unwrap();
+    std::fs::write(
+        dir.path().join("sqlcx.toml"),
+        r#"sql = './sql'
+parser = "postgres"
+
+[[targets]]
+language = "typescript"
+out = './src/db'
+schema = "typebox"
+driver = "pg"
+
+[[targets]]
+language = "rust"
+out = './rs/db'
+schema = "serde"
+driver = "sqlx"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        sql_dir.join("schema.sql"),
+        r#"
+CREATE TYPE status_kind AS ENUM ('active', 'archived');
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  name TEXT NOT NULL,
+  bio TEXT,
+  status status_kind NOT NULL DEFAULT 'active'
+);
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        sql_dir.join("queries/users.sql"),
+        r#"
+-- name: GetUser :one
+SELECT id, name, bio, status FROM users WHERE id = $1;
+
+-- name: ListUsersByIds :many
+SELECT id, name FROM users WHERE id IN (sqlc.slice('ids'));
+
+-- name: UpsertUser :exec
+INSERT INTO users (name, bio, status) VALUES ($1, $2, $3)
+ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name;
+"#,
+    )
+    .unwrap();
+
+    // Clean project: stats --strict passes and writes zero files
+    let strict_ok = sqlcx_bin()
+        .args(["stats", "--strict"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        strict_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&strict_ok.stderr)
+    );
+    let human = String::from_utf8_lossy(&strict_ok.stdout);
+    assert!(
+        human.contains("Schema: 1 table(s), 4 column(s) (1 nullable), 1 enum(s)"),
+        "{human}"
+    );
+    assert!(
+        human.contains("Queries: 3 total across 1 file(s)"),
+        "{human}"
+    );
+    assert!(human.contains("1 slice"), "{human}");
+    assert!(!dir.path().join(".sqlcx").exists());
+    assert!(!dir.path().join("src/db").exists());
+
+    // Structured JSON report
+    let json_out = sqlcx_bin()
+        .args(["stats", "--json"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(v["summary"]["tableCount"], 1);
+    assert_eq!(v["summary"]["columnCount"], 4);
+    assert_eq!(v["summary"]["nullableColumnCount"], 1);
+    assert_eq!(v["summary"]["enumCount"], 1);
+    assert_eq!(v["summary"]["queryCount"], 3);
+    assert_eq!(v["summary"]["sliceParamCount"], 1);
+    assert_eq!(v["summary"]["targetCount"], 2);
+    assert_eq!(v["commands"]["one"], 1);
+    assert_eq!(v["commands"]["many"], 1);
+    assert_eq!(v["commands"]["exec"], 1);
+    assert_eq!(v["summary"]["unusedTableCount"], 0);
+    assert_eq!(v["summary"]["unusedColumnCount"], 0);
+
+    // Add an unused table -> default stats exits 0, --strict exits 1
+    std::fs::write(
+        sql_dir.join("schema.sql"),
+        r#"
+CREATE TYPE status_kind AS ENUM ('active', 'archived');
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  name TEXT NOT NULL,
+  bio TEXT,
+  status status_kind NOT NULL DEFAULT 'active'
+);
+CREATE TABLE orphans (
+  id SERIAL PRIMARY KEY
+);
+"#,
+    )
+    .unwrap();
+
+    let default_with_unused = sqlcx_bin()
+        .args(["stats", "--json"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(default_with_unused.status.success());
+    let v2: serde_json::Value = serde_json::from_slice(&default_with_unused.stdout).unwrap();
+    assert_eq!(v2["summary"]["unusedTableCount"], 1);
+
+    let strict_fail = sqlcx_bin()
+        .args(["stats", "--strict"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!strict_fail.status.success());
+    assert!(String::from_utf8_lossy(&strict_fail.stderr).contains("stats strict check failed"));
 }

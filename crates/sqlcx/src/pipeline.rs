@@ -7,6 +7,7 @@ use sqlcx_core::{
     error::SqlcxError,
     generator::{GeneratedFile, resolve_language},
     ir::{ColumnDef, EnumDef, ParamDef, QueryCommand, SqlcxIR, TableDef},
+    linter::{LintReport, LintRule, lint_sql},
     parser::resolve_parser,
     schema_diff::{SchemaDiff, diff_schema_sql},
     utils::pascal_case,
@@ -173,6 +174,7 @@ struct LoadedProject {
     ir: SqlcxIR,
     outputs_by_dir: BTreeMap<PathBuf, Vec<GeneratedFile>>,
     target_summaries: Vec<InspectTargetSummary>,
+    target_bytes: Vec<usize>,
     total_files: usize,
 }
 
@@ -267,6 +269,7 @@ fn load_and_validate_project(
     let validated_targets = validate_targets(&config)?;
     let mut outputs_by_dir: BTreeMap<PathBuf, Vec<GeneratedFile>> = BTreeMap::new();
     let mut target_summaries = Vec::with_capacity(validated_targets.len());
+    let mut target_bytes = Vec::with_capacity(validated_targets.len());
     let mut total_files = 0usize;
 
     for (target, merged_target, plugin) in validated_targets {
@@ -274,6 +277,7 @@ fn load_and_validate_project(
         let out_dir = normalize_path(&resolve_path(cwd, &target.out));
         let entry = outputs_by_dir.entry(out_dir.clone()).or_default();
         let mut target_file_paths = Vec::with_capacity(files.len());
+        let mut bytes_for_target = 0usize;
         for file in files {
             if entry.iter().any(|existing| existing.path == file.path) {
                 return Err(SqlcxError::ConfigInvalid(format!(
@@ -282,6 +286,7 @@ fn load_and_validate_project(
                     out_dir.display()
                 )));
             }
+            bytes_for_target += file.content.len();
             target_file_paths.push(file.path.clone());
             entry.push(file);
             total_files += 1;
@@ -296,6 +301,7 @@ fn load_and_validate_project(
             overrides,
             files: target_file_paths,
         });
+        target_bytes.push(bytes_for_target);
     }
 
     Ok(LoadedProject {
@@ -303,6 +309,7 @@ fn load_and_validate_project(
         ir,
         outputs_by_dir,
         target_summaries,
+        target_bytes,
         total_files,
     })
 }
@@ -349,6 +356,290 @@ pub fn inspect_project(cwd: &Path) -> sqlcx_core::error::Result<InspectReport> {
         enums: loaded.ir.enums,
         queries,
         targets: loaded.target_summaries,
+    })
+}
+
+/// Run offline SQL query and schema linting over the project in `cwd` (zero disk writes).
+pub fn lint_project(cwd: &Path) -> sqlcx_core::error::Result<LintReport> {
+    let config = load_config(cwd)?;
+    validate_config(&config)?;
+
+    let sql_dir = resolve_path(cwd, &config.sql);
+    if !sql_dir.exists() {
+        return Err(SqlcxError::ConfigInvalid(format!(
+            "SQL directory does not exist: {}",
+            sql_dir.display()
+        )));
+    }
+    if !sql_dir.is_dir() {
+        return Err(SqlcxError::ConfigInvalid(format!(
+            "SQL path is not a directory: {}",
+            sql_dir.display()
+        )));
+    }
+
+    let sql_dir_canon = std::fs::canonicalize(&sql_dir).unwrap_or_else(|_| sql_dir.clone());
+    let mut excluded_dirs = Vec::new();
+    let default_migrations = sql_dir_canon.join("migrations");
+    if default_migrations.exists() {
+        excluded_dirs
+            .push(std::fs::canonicalize(&default_migrations).unwrap_or(default_migrations));
+    }
+    if let Some(mig) = &config.migrate {
+        let mig_dir = resolve_path(cwd, &mig.dir);
+        if mig_dir.exists() {
+            excluded_dirs.push(std::fs::canonicalize(&mig_dir).unwrap_or(mig_dir));
+        }
+    }
+
+    let all_sql = collect_sql_files(&sql_dir_canon, &excluded_dirs)?;
+    if all_sql.is_empty() {
+        return Err(SqlcxError::ConfigInvalid(format!(
+            "no .sql files found in {}",
+            sql_dir.display()
+        )));
+    }
+
+    let sql_file_structs: Vec<SqlFile> = all_sql
+        .iter()
+        .map(|p| -> sqlcx_core::error::Result<SqlFile> {
+            Ok(SqlFile {
+                path: p.to_string_lossy().into_owned(),
+                content: std::fs::read_to_string(p)?,
+            })
+        })
+        .collect::<sqlcx_core::error::Result<Vec<_>>>()?;
+
+    let queries_dir = sql_dir_canon.join("queries");
+    let (schema_files, query_files) = partition_sql_files(&queries_dir, &sql_file_structs);
+
+    let mut combined_schema = String::new();
+    for path in &schema_files {
+        let content = std::fs::read_to_string(path)?;
+        if !combined_schema.is_empty() {
+            combined_schema.push_str("\n\n");
+        }
+        combined_schema.push_str(&content);
+    }
+
+    let cwd_canon = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let mut query_sources = Vec::with_capacity(query_files.len());
+    for path in &query_files {
+        let content = std::fs::read_to_string(path)?;
+        let rel = display_relative_path(&cwd_canon, &path.to_string_lossy());
+        query_sources.push((rel, content));
+    }
+
+    lint_sql(&config.parser, &combined_schema, &query_sources)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandBreakdown {
+    pub one: usize,
+    pub many: usize,
+    pub exec: usize,
+    pub exec_result: usize,
+    pub batch_exec: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsSummary {
+    pub table_count: usize,
+    pub column_count: usize,
+    pub nullable_column_count: usize,
+    pub enum_count: usize,
+    pub query_file_count: usize,
+    pub query_count: usize,
+    pub total_param_count: usize,
+    pub slice_param_count: usize,
+    pub total_return_column_count: usize,
+    pub target_count: usize,
+    pub generated_file_count: usize,
+    pub unused_table_count: usize,
+    pub unused_column_count: usize,
+    pub lint_error_count: usize,
+    pub lint_warning_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetStats {
+    pub language: String,
+    pub schema: String,
+    pub driver: String,
+    pub out: String,
+    pub file_count: usize,
+    pub total_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsReport {
+    pub parser: String,
+    pub sql_dir: String,
+    pub summary: StatsSummary,
+    pub commands: CommandBreakdown,
+    pub queries_by_file: BTreeMap<String, usize>,
+    pub targets: Vec<TargetStats>,
+}
+
+impl StatsReport {
+    pub fn has_strict_issues(&self) -> bool {
+        self.summary.lint_error_count > 0
+            || self.summary.lint_warning_count > 0
+            || self.summary.unused_table_count > 0
+            || self.summary.unused_column_count > 0
+    }
+
+    pub fn format_human(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "Parser: {} (sql: {})\n",
+            self.parser, self.sql_dir
+        ));
+        out.push_str(&format!(
+            "Schema: {} table(s), {} column(s) ({} nullable), {} enum(s)\n",
+            self.summary.table_count,
+            self.summary.column_count,
+            self.summary.nullable_column_count,
+            self.summary.enum_count
+        ));
+        out.push_str(&format!(
+            "Queries: {} total across {} file(s) (:one={}, :many={}, :exec={}, :execresult={}, :batchexec={})\n",
+            self.summary.query_count,
+            self.summary.query_file_count,
+            self.commands.one,
+            self.commands.many,
+            self.commands.exec,
+            self.commands.exec_result,
+            self.commands.batch_exec
+        ));
+        out.push_str(&format!(
+            "Parameters: {} total ({} slice), {} return column(s)\n",
+            self.summary.total_param_count,
+            self.summary.slice_param_count,
+            self.summary.total_return_column_count
+        ));
+        out.push_str(&format!(
+            "Coverage: {} unused table(s), {} unused column(s), {} lint error(s), {} lint warning(s)\n",
+            self.summary.unused_table_count,
+            self.summary.unused_column_count,
+            self.summary.lint_error_count,
+            self.summary.lint_warning_count
+        ));
+
+        if !self.queries_by_file.is_empty() {
+            out.push_str("\nQuery Files:\n");
+            for (file, count) in &self.queries_by_file {
+                out.push_str(&format!("  - {file}: {count} query(s)\n"));
+            }
+        }
+
+        if !self.targets.is_empty() {
+            out.push_str(&format!(
+                "\nTargets: {} target(s), {} generated file(s)\n",
+                self.summary.target_count, self.summary.generated_file_count
+            ));
+            for t in &self.targets {
+                out.push_str(&format!(
+                    "  - {} [schema={}, driver={}, out={}] -> {} file(s), {} bytes\n",
+                    t.language, t.schema, t.driver, t.out, t.file_count, t.total_bytes
+                ));
+            }
+        }
+
+        out
+    }
+}
+
+/// Compute offline project metrics (schema, queries, commands, coverage, targets) with zero disk writes.
+pub fn stats_project(cwd: &Path) -> sqlcx_core::error::Result<StatsReport> {
+    let loaded = load_and_validate_project(cwd, false, false)?;
+    let lint = lint_project(cwd)?;
+    let cwd_canon = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+
+    let column_count: usize = loaded.ir.tables.iter().map(|t| t.columns.len()).sum();
+    let nullable_column_count: usize = loaded
+        .ir
+        .tables
+        .iter()
+        .flat_map(|t| &t.columns)
+        .filter(|c| c.nullable)
+        .count();
+
+    let mut commands = CommandBreakdown::default();
+    let mut queries_by_file: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total_param_count = 0usize;
+    let mut slice_param_count = 0usize;
+    let mut total_return_column_count = 0usize;
+
+    for q in &loaded.ir.queries {
+        match q.command {
+            QueryCommand::One => commands.one += 1,
+            QueryCommand::Many => commands.many += 1,
+            QueryCommand::Exec => commands.exec += 1,
+            QueryCommand::ExecResult => commands.exec_result += 1,
+            QueryCommand::BatchExec => commands.batch_exec += 1,
+        }
+        let rel = display_relative_path(&cwd_canon, &q.source_file);
+        *queries_by_file.entry(rel).or_insert(0) += 1;
+        total_param_count += q.params.len();
+        slice_param_count += q.params.iter().filter(|p| p.is_slice).count();
+        total_return_column_count += q.returns.len();
+    }
+
+    let unused_table_count = lint
+        .findings
+        .iter()
+        .filter(|f| f.rule == LintRule::UnusedTable)
+        .count();
+    let unused_column_count = lint
+        .findings
+        .iter()
+        .filter(|f| f.rule == LintRule::UnusedColumn)
+        .count();
+
+    let targets: Vec<TargetStats> = loaded
+        .target_summaries
+        .into_iter()
+        .zip(loaded.target_bytes)
+        .map(|(t, total_bytes)| TargetStats {
+            language: t.language,
+            schema: t.schema,
+            driver: t.driver,
+            out: t.out,
+            file_count: t.files.len(),
+            total_bytes,
+        })
+        .collect();
+
+    let summary = StatsSummary {
+        table_count: loaded.ir.tables.len(),
+        column_count,
+        nullable_column_count,
+        enum_count: loaded.ir.enums.len(),
+        query_file_count: queries_by_file.len(),
+        query_count: loaded.ir.queries.len(),
+        total_param_count,
+        slice_param_count,
+        total_return_column_count,
+        target_count: targets.len(),
+        generated_file_count: loaded.total_files,
+        unused_table_count,
+        unused_column_count,
+        lint_error_count: lint.summary.errors,
+        lint_warning_count: lint.summary.warnings,
+    };
+
+    Ok(StatsReport {
+        parser: loaded.config.parser,
+        sql_dir: loaded.config.sql,
+        summary,
+        commands,
+        queries_by_file,
+        targets,
     })
 }
 

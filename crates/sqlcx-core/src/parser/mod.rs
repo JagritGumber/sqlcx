@@ -9,6 +9,7 @@ pub mod named_params;
 pub mod postgres;
 pub mod sqlite;
 pub mod upsert;
+pub mod views;
 
 use std::collections::HashMap;
 use std::sync::LazyLock;

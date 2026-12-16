@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::error::Result;
-use crate::ir::{ColumnDef, EnumDef, QueryDef, SqlType, SqlTypeCategory, TableDef};
+use crate::ir::{ColumnDef, EnumDef, QueryDef, RelationKind, SqlType, SqlTypeCategory, TableDef};
 use crate::parser::compound::{resolve_compound_select_columns, split_compound_branches};
 use crate::parser::cte::resolve_cte_context_for_dialect;
 use crate::parser::ddl::{
@@ -15,6 +15,7 @@ use crate::parser::diagnostics::ensure_query_diagnostics_clean;
 use crate::parser::expr::SqlDialect;
 use crate::parser::joins::parse_join_clauses;
 use crate::parser::named_params::{NamedParamDialect, rewrite_named_params};
+use crate::parser::views::resolve_views_into_tables;
 use crate::parser::{
     DatabaseParser, QmarkAndSlicePositions, apply_column_annotations, apply_named_param_meta,
     build_params, extract_subquery_spans, find_from_table_in_sql,
@@ -174,6 +175,7 @@ fn parse_schema_tables(sql: &str) -> Vec<TableDef> {
             columns,
             primary_key,
             unique_constraints,
+            kind: RelationKind::Table,
         });
     }
 
@@ -229,8 +231,10 @@ impl Default for SqliteParser {
 impl DatabaseParser for SqliteParser {
     fn parse_schema(&self, sql: &str) -> Result<(Vec<TableDef>, Vec<EnumDef>)> {
         // SQLite has no standalone ENUM types
-        let tables = parse_schema_tables(sql);
-        Ok((tables, Vec::new()))
+        let mut tables = parse_schema_tables(sql);
+        let enums = Vec::new();
+        resolve_views_into_tables(sql, &mut tables, &enums, SqlDialect::Sqlite)?;
+        Ok((tables, enums))
     }
 
     fn parse_queries(

@@ -1563,6 +1563,7 @@ mod tests {
                 ],
                 primary_key: vec!["id".to_string()],
                 unique_constraints: vec![],
+                kind: crate::ir::RelationKind::Table,
             },
             TableDef {
                 name: "orgs".to_string(),
@@ -1573,6 +1574,7 @@ mod tests {
                 ],
                 primary_key: vec!["id".to_string()],
                 unique_constraints: vec![],
+                kind: crate::ir::RelationKind::Table,
             },
         ]
     }

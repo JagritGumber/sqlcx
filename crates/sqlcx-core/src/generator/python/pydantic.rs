@@ -551,6 +551,7 @@ mod tests {
                 }],
                 primary_key: vec![],
                 unique_constraints: vec![],
+                kind: crate::ir::RelationKind::Table,
             }],
             queries: vec![],
             enums: vec![],

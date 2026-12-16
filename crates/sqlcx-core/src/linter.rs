@@ -1250,6 +1250,7 @@ UPDATE users SET name = $1 WHERE id = $2;
                 }],
                 primary_key: vec![],
                 unique_constraints: vec![],
+                kind: crate::ir::RelationKind::Table,
             }],
             queries: vec![QueryDef {
                 name: "FindUsers".to_string(),

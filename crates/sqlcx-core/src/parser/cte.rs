@@ -404,6 +404,7 @@ pub(crate) fn resolve_cte_context_for_dialect(
             columns: resolved_cols,
             primary_key: Vec::new(),
             unique_constraints: Vec::new(),
+            kind: crate::ir::RelationKind::Table,
         };
 
         upsert_virtual_table(&mut effective_tables, virtual_table);
@@ -477,6 +478,7 @@ mod tests {
                 ],
                 primary_key: vec!["id".to_string()],
                 unique_constraints: vec![],
+                kind: crate::ir::RelationKind::Table,
             },
             TableDef {
                 name: "orgs".to_string(),
@@ -486,6 +488,7 @@ mod tests {
                 ],
                 primary_key: vec!["id".to_string()],
                 unique_constraints: vec![],
+                kind: crate::ir::RelationKind::Table,
             },
         ]
     }
@@ -572,6 +575,7 @@ mod tests {
             ],
             primary_key: vec!["id".to_string()],
             unique_constraints: vec![],
+            kind: crate::ir::RelationKind::Table,
         }];
         let sql = "WITH RECURSIVE tree AS (\
             SELECT id, name FROM categories WHERE parent_id IS NULL \

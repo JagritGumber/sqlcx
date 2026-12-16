@@ -79,6 +79,25 @@ pub struct ColumnDef {
     pub has_default: bool,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RelationKind {
+    #[default]
+    Table,
+    View,
+    MaterializedView,
+}
+
+impl RelationKind {
+    pub fn is_table(&self) -> bool {
+        matches!(self, Self::Table)
+    }
+
+    pub fn is_view(&self) -> bool {
+        matches!(self, Self::View | Self::MaterializedView)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct TableDef {
@@ -86,6 +105,8 @@ pub struct TableDef {
     pub columns: Vec<ColumnDef>,
     pub primary_key: Vec<String>,
     pub unique_constraints: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "RelationKind::is_table")]
+    pub kind: RelationKind,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -173,6 +194,7 @@ mod tests {
                 columns: vec![make_column("id", false), make_column("email", false)],
                 primary_key: vec!["id".to_string()],
                 unique_constraints: vec![vec!["email".to_string()]],
+                kind: RelationKind::Table,
             }],
             queries: vec![],
             enums: vec![],
@@ -239,6 +261,7 @@ mod tests {
             columns: vec![make_column("price", true)],
             primary_key: vec!["id".to_string()],
             unique_constraints: vec![],
+            kind: RelationKind::Table,
         };
 
         let v: Value = serde_json::to_value(&table).unwrap();

@@ -17,6 +17,14 @@ pub(crate) struct CreateTableBlock {
     pub body: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CreateViewBlock {
+    pub name: String,
+    pub is_materialized: bool,
+    pub explicit_columns: Vec<String>,
+    pub query_sql: String,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct TableBodyItem {
     pub text: String,
@@ -357,6 +365,341 @@ pub(crate) fn extract_create_table_blocks(sql: &str) -> Vec<CreateTableBlock> {
                 i = close_pos + 1;
                 continue;
             }
+        }
+
+        i += 1;
+    }
+
+    blocks
+}
+
+/// Find the end of a top-level SQL statement starting at `start` (stopping at `;`
+/// at parenthesis depth 0, or EOF), skipping strings, quoted identifiers, and comments.
+fn find_statement_end(sql: &str, start: usize) -> usize {
+    let bytes = sql.as_bytes();
+    let mut i = start;
+    let mut depth = 0i32;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'\'' | b'"' | b'`' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == q {
+                        if i + 1 < bytes.len() && bytes[i + 1] == q {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = (depth - 1).max(0);
+                i += 1;
+            }
+            b';' if depth == 0 => return i,
+            _ => i += 1,
+        }
+    }
+
+    bytes.len()
+}
+
+/// Strip trailing `WITH [NO] DATA` or `WITH [CASCADED|LOCAL] CHECK OPTION` clauses
+/// from a `CREATE [MATERIALIZED] VIEW ... AS <query>` body at parenthesis depth 0.
+fn strip_trailing_view_options(query: &str) -> String {
+    let bytes = query.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    let mut last_with_pos: Option<usize> = None;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'\'' | b'"' | b'`' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == q {
+                        if i + 1 < bytes.len() && bytes[i + 1] == q {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = (depth - 1).max(0);
+                i += 1;
+            }
+            _ if depth == 0 && keyword_at(bytes, i, b"WITH") => {
+                let p1 = skip_ws_and_comments(bytes, i + 4);
+                let is_with_data = keyword_at(bytes, p1, b"DATA")
+                    || (keyword_at(bytes, p1, b"NO")
+                        && keyword_at(bytes, skip_ws_and_comments(bytes, p1 + 2), b"DATA"));
+                let is_check_opt = keyword_at(bytes, p1, b"CHECK")
+                    || ((keyword_at(bytes, p1, b"CASCADED") || keyword_at(bytes, p1, b"LOCAL"))
+                        && {
+                            let kw_len = if keyword_at(bytes, p1, b"CASCADED") {
+                                8
+                            } else {
+                                5
+                            };
+                            keyword_at(bytes, skip_ws_and_comments(bytes, p1 + kw_len), b"CHECK")
+                        });
+                if is_with_data || is_check_opt {
+                    last_with_pos = Some(i);
+                }
+                i += 4;
+            }
+            _ => i += 1,
+        }
+    }
+
+    match last_with_pos {
+        Some(pos) => query[..pos].trim().to_string(),
+        None => query.trim().to_string(),
+    }
+}
+
+/// Extract all `CREATE [OR REPLACE] [TEMP|TEMPORARY] [RECURSIVE] [MATERIALIZED] VIEW`
+/// statements from a SQL script across Postgres, MySQL, and SQLite syntax variants.
+pub(crate) fn extract_create_view_blocks(sql: &str) -> Vec<CreateViewBlock> {
+    let bytes = sql.as_bytes();
+    let mut blocks = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if keyword_at(bytes, i, b"CREATE") {
+            let mut pos = skip_ws_and_comments(bytes, i + 6);
+            let mut is_materialized = false;
+
+            // Consume optional view modifiers before VIEW
+            loop {
+                if keyword_at(bytes, pos, b"OR") {
+                    let p1 = skip_ws_and_comments(bytes, pos + 2);
+                    if keyword_at(bytes, p1, b"REPLACE") {
+                        pos = skip_ws_and_comments(bytes, p1 + 7);
+                        continue;
+                    }
+                }
+                if keyword_at(bytes, pos, b"TEMPORARY") {
+                    pos = skip_ws_and_comments(bytes, pos + 9);
+                    continue;
+                }
+                if keyword_at(bytes, pos, b"TEMP") {
+                    pos = skip_ws_and_comments(bytes, pos + 4);
+                    continue;
+                }
+                if keyword_at(bytes, pos, b"RECURSIVE") {
+                    pos = skip_ws_and_comments(bytes, pos + 9);
+                    continue;
+                }
+                if keyword_at(bytes, pos, b"MATERIALIZED") {
+                    is_materialized = true;
+                    pos = skip_ws_and_comments(bytes, pos + 12);
+                    continue;
+                }
+                // MySQL ALGORITHM = UNDEFINED|MERGE|TEMPTABLE
+                if keyword_at(bytes, pos, b"ALGORITHM") {
+                    let p1 = skip_ws_and_comments(bytes, pos + 9);
+                    if bytes.get(p1) == Some(&b'=')
+                        && let Some((_, after_val)) = read_sql_ident(sql, p1 + 1)
+                    {
+                        pos = skip_ws_and_comments(bytes, after_val);
+                        continue;
+                    }
+                }
+                // MySQL DEFINER = user@host | CURRENT_USER[()]
+                if keyword_at(bytes, pos, b"DEFINER") {
+                    let p1 = skip_ws_and_comments(bytes, pos + 7);
+                    if bytes.get(p1) == Some(&b'=') {
+                        let mut p2 = skip_ws_and_comments(bytes, p1 + 1);
+                        while p2 < bytes.len()
+                            && !keyword_at(bytes, p2, b"SQL")
+                            && !keyword_at(bytes, p2, b"VIEW")
+                        {
+                            p2 += 1;
+                        }
+                        pos = skip_ws_and_comments(bytes, p2);
+                        continue;
+                    }
+                }
+                // MySQL SQL SECURITY DEFINER|INVOKER
+                if keyword_at(bytes, pos, b"SQL") {
+                    let p1 = skip_ws_and_comments(bytes, pos + 3);
+                    if keyword_at(bytes, p1, b"SECURITY") {
+                        let p2 = skip_ws_and_comments(bytes, p1 + 8);
+                        if let Some((_, after_sec)) = read_sql_ident(sql, p2) {
+                            pos = skip_ws_and_comments(bytes, after_sec);
+                            continue;
+                        }
+                    }
+                }
+                break;
+            }
+
+            if !keyword_at(bytes, pos, b"VIEW") {
+                i += 6;
+                continue;
+            }
+            pos = skip_ws_and_comments(bytes, pos + 4);
+
+            // Optional IF NOT EXISTS
+            if keyword_at(bytes, pos, b"IF") {
+                let p1 = skip_ws_and_comments(bytes, pos + 2);
+                if keyword_at(bytes, p1, b"NOT") {
+                    let p2 = skip_ws_and_comments(bytes, p1 + 3);
+                    if keyword_at(bytes, p2, b"EXISTS") {
+                        pos = skip_ws_and_comments(bytes, p2 + 6);
+                    }
+                }
+            }
+
+            // View name with optional schema qualifier `schema.view`
+            let Some((first_ident, after_first)) = read_sql_ident(sql, pos) else {
+                i += 6;
+                continue;
+            };
+            let mut next_pos = skip_ws_and_comments(bytes, after_first);
+            let view_name = if bytes.get(next_pos) == Some(&b'.') {
+                if let Some((second_ident, after_second)) = read_sql_ident(sql, next_pos + 1) {
+                    next_pos = skip_ws_and_comments(bytes, after_second);
+                    second_ident.to_lowercase()
+                } else {
+                    first_ident.to_lowercase()
+                }
+            } else {
+                first_ident.to_lowercase()
+            };
+
+            // Optional explicit column list `(col1, col2, ...)`
+            let explicit_columns = if bytes.get(next_pos) == Some(&b'(')
+                && let Some(close_pos) = find_matching_paren(sql, next_pos)
+            {
+                let cols = parse_column_name_list(&sql[next_pos + 1..close_pos]);
+                next_pos = skip_ws_and_comments(bytes, close_pos + 1);
+                cols
+            } else {
+                Vec::new()
+            };
+
+            // Optional Postgres view options before AS: WITH (...), USING method, TABLESPACE name
+            loop {
+                if keyword_at(bytes, next_pos, b"WITH") {
+                    let p1 = skip_ws_and_comments(bytes, next_pos + 4);
+                    if bytes.get(p1) == Some(&b'(')
+                        && let Some(close_pos) = find_matching_paren(sql, p1)
+                    {
+                        next_pos = skip_ws_and_comments(bytes, close_pos + 1);
+                        continue;
+                    }
+                }
+                if keyword_at(bytes, next_pos, b"USING")
+                    && let Some((_, after_m)) = read_sql_ident(sql, next_pos + 5)
+                {
+                    next_pos = skip_ws_and_comments(bytes, after_m);
+                    continue;
+                }
+                if keyword_at(bytes, next_pos, b"TABLESPACE")
+                    && let Some((_, after_ts)) = read_sql_ident(sql, next_pos + 10)
+                {
+                    next_pos = skip_ws_and_comments(bytes, after_ts);
+                    continue;
+                }
+                break;
+            }
+
+            if !keyword_at(bytes, next_pos, b"AS") {
+                i += 6;
+                continue;
+            }
+            let query_start = skip_ws_and_comments(bytes, next_pos + 2);
+            let stmt_end = find_statement_end(sql, query_start);
+            let query_sql = strip_trailing_view_options(&sql[query_start..stmt_end]);
+
+            if !query_sql.is_empty() {
+                blocks.push(CreateViewBlock {
+                    name: view_name,
+                    is_materialized,
+                    explicit_columns,
+                    query_sql,
+                });
+            }
+
+            i = (stmt_end + 1).min(bytes.len());
+            continue;
         }
 
         i += 1;

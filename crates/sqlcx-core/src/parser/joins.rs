@@ -916,6 +916,7 @@ mod tests {
             columns: cols.iter().map(|c| col(c)).collect(),
             primary_key: vec![],
             unique_constraints: vec![],
+            kind: crate::ir::RelationKind::Table,
         }
     }
 

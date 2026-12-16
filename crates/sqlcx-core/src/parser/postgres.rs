@@ -5,7 +5,7 @@ use regex::Regex;
 
 use crate::error::Result;
 use crate::generator::placeholders::extract_sqlc_slices;
-use crate::ir::{ColumnDef, EnumDef, QueryDef, SqlType, SqlTypeCategory, TableDef};
+use crate::ir::{ColumnDef, EnumDef, QueryDef, RelationKind, SqlType, SqlTypeCategory, TableDef};
 use crate::parser::compound::{resolve_compound_select_columns, split_compound_branches};
 use crate::parser::cte::resolve_cte_context_for_dialect;
 use crate::parser::ddl::{
@@ -17,6 +17,7 @@ use crate::parser::expr::SqlDialect;
 use crate::parser::joins::parse_join_clauses;
 use crate::parser::named_params::{NamedParamDialect, rewrite_named_params};
 use crate::parser::upsert::parse_upsert;
+use crate::parser::views::resolve_views_into_tables;
 use crate::parser::{
     DatabaseParser, InferredParamCol, apply_column_annotations, apply_named_param_meta,
     build_params, extract_insert_value_bindings, extract_subquery_spans,
@@ -332,6 +333,7 @@ fn parse_schema_tables(sql: &str, enum_names: &HashSet<String>) -> Vec<TableDef>
             columns,
             primary_key,
             unique_constraints,
+            kind: RelationKind::Table,
         });
     }
 
@@ -536,7 +538,8 @@ impl DatabaseParser for PostgresParser {
     fn parse_schema(&self, sql: &str) -> Result<(Vec<TableDef>, Vec<EnumDef>)> {
         let enums = parse_enum_defs(sql);
         let enum_names: HashSet<String> = enums.iter().map(|e| e.name.clone()).collect();
-        let tables = parse_schema_tables(sql, &enum_names);
+        let mut tables = parse_schema_tables(sql, &enum_names);
+        resolve_views_into_tables(sql, &mut tables, &enums, SqlDialect::Postgres)?;
         Ok((tables, enums))
     }
 

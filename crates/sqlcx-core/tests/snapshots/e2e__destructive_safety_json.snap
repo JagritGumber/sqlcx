@@ -1,0 +1,58 @@
+---
+source: crates/sqlcx-core/tests/e2e.rs
+expression: "serde_json::to_string_pretty(&analysis).unwrap()"
+---
+{
+  "safe": false,
+  "destructiveCount": 8,
+  "findings": [
+    {
+      "kind": "drop_table",
+      "severity": "high",
+      "target": "deprecated_tokens",
+      "message": "dropping table `deprecated_tokens` deletes all stored rows"
+    },
+    {
+      "kind": "drop_column",
+      "severity": "high",
+      "target": "users.legacy_code",
+      "message": "dropping column `users.legacy_code` permanently discards column data"
+    },
+    {
+      "kind": "drop_enum",
+      "severity": "high",
+      "target": "old_status",
+      "message": "dropping enum `old_status` breaks columns referencing it"
+    },
+    {
+      "kind": "enum_value_removed",
+      "severity": "high",
+      "target": "role_kind",
+      "message": "removing enum value(s) [admin] from `role_kind` fails if existing rows use them"
+    },
+    {
+      "kind": "type_narrowing",
+      "severity": "high",
+      "target": "users.email",
+      "message": "narrowing or incompatible type change on `users.email` (`varchar(255)` -> `varchar(64)`)"
+    },
+    {
+      "kind": "type_narrowing",
+      "severity": "high",
+      "target": "users.score",
+      "message": "narrowing or incompatible type change on `users.score` (`bigint` -> `integer`)"
+    },
+    {
+      "kind": "not_null_without_default",
+      "severity": "high",
+      "target": "users.bio",
+      "message": "tightening `users.bio` to NOT NULL without a DEFAULT fails if existing rows contain NULL"
+    },
+    {
+      "kind": "not_null_without_default",
+      "severity": "high",
+      "target": "users.tenant_id",
+      "message": "adding NOT NULL column `users.tenant_id` without a DEFAULT fails on non-empty tables"
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+---
+source: crates/sqlcx-core/tests/e2e.rs
+expression: analysis.format_human()
+---
+Destructive safety check failed: 8 breaking operation(s) detected:
+  - [drop_table] (high) `deprecated_tokens`: dropping table `deprecated_tokens` deletes all stored rows
+  - [drop_column] (high) `users.legacy_code`: dropping column `users.legacy_code` permanently discards column data
+  - [drop_enum] (high) `old_status`: dropping enum `old_status` breaks columns referencing it
+  - [enum_value_removed] (high) `role_kind`: removing enum value(s) [admin] from `role_kind` fails if existing rows use them
+  - [type_narrowing] (high) `users.email`: narrowing or incompatible type change on `users.email` (`varchar(255)` -> `varchar(64)`)
+  - [type_narrowing] (high) `users.score`: narrowing or incompatible type change on `users.score` (`bigint` -> `integer`)
+  - [not_null_without_default] (high) `users.bio`: tightening `users.bio` to NOT NULL without a DEFAULT fails if existing rows contain NULL
+  - [not_null_without_default] (high) `users.tenant_id`: adding NOT NULL column `users.tenant_id` without a DEFAULT fails on non-empty tables

@@ -1,6 +1,6 @@
 use sqlcx_core::{
-    config::TargetConfig, generator::resolve_language, ir::SqlcxIR, parser::resolve_parser,
-    schema_diff::diff_schema_sql,
+    config::TargetConfig, generator::resolve_language, ir::SqlcxIR, linter::lint_sql,
+    parser::resolve_parser, schema_diff::diff_schema_sql,
 };
 
 const SCHEMA_SQL: &str = include_str!(concat!(
@@ -1413,5 +1413,388 @@ CREATE TABLE workspaces (
     insta::assert_snapshot!(
         "schema_diff_postgres_json",
         serde_json::to_string_pretty(&diff).unwrap()
+    );
+}
+
+#[test]
+fn upserts_cross_target_golden_snapshots() {
+    let pg_schema = r#"
+CREATE TYPE user_status AS ENUM ('active', 'inactive');
+
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  bio TEXT,
+  status user_status NOT NULL DEFAULT 'active'
+);
+"#;
+
+    let pg_queries = r#"
+-- name: UpsertUser :one
+-- @param $3 initial_bio
+-- @param $4 fallback_bio
+INSERT INTO users AS u (email, name, bio)
+VALUES ($1, $2, $3)
+ON CONFLICT (email)
+DO UPDATE SET
+  name = EXCLUDED.name,
+  bio = COALESCE($4, u.bio)
+WHERE u.status = $5
+RETURNING u.id, u.email, COALESCE(u.bio, '') AS bio_text, (xmax = 0) AS inserted;
+
+-- name: InsertUserIfAbsent :one
+INSERT INTO users (email, name)
+VALUES ($1, $2)
+ON CONFLICT (email) DO NOTHING
+RETURNING id, email, name;
+"#;
+
+    let parser = resolve_parser("postgres").unwrap();
+    let (tables, enums) = parser.parse_schema(pg_schema).unwrap();
+    let queries = parser
+        .parse_queries(pg_queries, &tables, &enums, "queries/upserts.sql")
+        .unwrap();
+    let ir = SqlcxIR {
+        tables,
+        queries,
+        enums,
+    };
+
+    let targets = [
+        (
+            "typescript",
+            "typebox",
+            "pg",
+            "upserts.queries.ts",
+            "upsert_ts_pg",
+        ),
+        (
+            "python",
+            "pydantic",
+            "psycopg",
+            "upserts_queries.py",
+            "upsert_py_psycopg",
+        ),
+        (
+            "go",
+            "structs",
+            "pgx",
+            "upserts.queries.go",
+            "upsert_go_pgx",
+        ),
+        (
+            "rust",
+            "serde",
+            "sqlx",
+            "upserts_queries.rs",
+            "upsert_rust_sqlx",
+        ),
+    ];
+
+    for (lang, schema_gen, driver, expected_file, snap_name) in targets {
+        let plugin = resolve_language(lang, schema_gen, driver).unwrap();
+        let files = plugin
+            .generate(
+                &ir,
+                &TargetConfig {
+                    language: lang.to_string(),
+                    out: "./out".to_string(),
+                    schema: schema_gen.to_string(),
+                    driver: driver.to_string(),
+                    overrides: std::collections::HashMap::new(),
+                },
+            )
+            .unwrap();
+        let file = files
+            .iter()
+            .find(|f| f.path == expected_file)
+            .unwrap_or_else(|| panic!("missing {expected_file} for {lang}/{driver}"));
+        insta::assert_snapshot!(snap_name, &file.content);
+    }
+
+    // Also verify MySQL ON DUPLICATE KEY UPDATE and SQLite ON CONFLICT RETURNING end-to-end
+    let mysql_schema = "CREATE TABLE users (id INT AUTO_INCREMENT PRIMARY KEY, email VARCHAR(255) NOT NULL UNIQUE, name VARCHAR(255) NOT NULL, bio TEXT);";
+    let mysql_sql = "-- name: UpsertMysqlUser :execresult\n-- @param $3 initial_bio\n-- @param $4 updated_bio\nINSERT INTO users (email, name, bio) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE name = VALUES(name), bio = COALESCE(?, bio);";
+    let mysql_parser = resolve_parser("mysql").unwrap();
+    let (mt, me) = mysql_parser.parse_schema(mysql_schema).unwrap();
+    let mq = mysql_parser
+        .parse_queries(mysql_sql, &mt, &me, "queries/users.sql")
+        .unwrap();
+    assert_eq!(mq[0].params.len(), 4);
+    assert_eq!(mq[0].params[3].name, "updated_bio");
+
+    let sqlite_schema = "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, name TEXT NOT NULL);";
+    let sqlite_sql = "-- name: UpsertSqliteUser :one\nINSERT INTO users (email, name) VALUES (?, ?) ON CONFLICT (email) DO UPDATE SET name = excluded.name RETURNING id, email, name;";
+    let sqlite_parser = resolve_parser("sqlite").unwrap();
+    let (st, se) = sqlite_parser.parse_schema(sqlite_schema).unwrap();
+    let sq = sqlite_parser
+        .parse_queries(sqlite_sql, &st, &se, "queries/users.sql")
+        .unwrap();
+    assert_eq!(sq[0].params.len(), 2);
+    assert_eq!(sq[0].returns.len(), 3);
+}
+
+#[test]
+fn array_and_slice_params_cross_target_golden_snapshots() {
+    let schema = r#"
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  tags TEXT[]
+);
+"#;
+
+    let queries_sql = r#"
+-- name: FindUsersByIdsAndTag :many
+SELECT id, email, name
+FROM users
+WHERE id = ANY($1) AND $2 = ANY(tags);
+
+-- name: FindUsersByIdSlice :many
+SELECT id, email, name
+FROM users
+WHERE id IN (sqlc.slice('user_ids')) AND name = $1;
+"#;
+
+    let parser = resolve_parser("postgres").unwrap();
+    let (tables, enums) = parser.parse_schema(schema).unwrap();
+    let queries = parser
+        .parse_queries(queries_sql, &tables, &enums, "queries/arrays.sql")
+        .unwrap();
+    let ir = SqlcxIR {
+        tables,
+        queries,
+        enums,
+    };
+
+    let targets = [
+        (
+            "typescript",
+            "typebox",
+            "pg",
+            "arrays.queries.ts",
+            "array_slice_ts_pg",
+        ),
+        (
+            "python",
+            "pydantic",
+            "asyncpg",
+            "arrays_queries.py",
+            "array_slice_py_asyncpg",
+        ),
+        (
+            "go",
+            "structs",
+            "pgx",
+            "arrays.queries.go",
+            "array_slice_go_pgx",
+        ),
+        (
+            "rust",
+            "serde",
+            "sqlx",
+            "arrays_queries.rs",
+            "array_slice_rust_sqlx",
+        ),
+        (
+            "rust",
+            "serde",
+            "tokio-postgres",
+            "arrays_queries.rs",
+            "array_slice_rust_tokio_postgres",
+        ),
+    ];
+
+    for (lang, schema_gen, driver, expected_file, snap_name) in targets {
+        let plugin = resolve_language(lang, schema_gen, driver).unwrap();
+        let files = plugin
+            .generate(
+                &ir,
+                &TargetConfig {
+                    language: lang.to_string(),
+                    out: "./out".to_string(),
+                    schema: schema_gen.to_string(),
+                    driver: driver.to_string(),
+                    overrides: std::collections::HashMap::new(),
+                },
+            )
+            .unwrap();
+        let file = files
+            .iter()
+            .find(|f| f.path == expected_file)
+            .unwrap_or_else(|| panic!("missing {expected_file} for {lang}/{driver}"));
+        insta::assert_snapshot!(snap_name, &file.content);
+    }
+
+    // Verify SQLite positional `?` + sqlc.slice across TS/Python/Go/Rust SQLite drivers
+    let sqlite_schema =
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, active BOOLEAN NOT NULL);";
+    let sqlite_sql = "-- name: FindActiveUsersInIds :many\nSELECT id, name FROM users WHERE id IN (sqlc.slice('ids')) AND active = ?;";
+    let sqlite_parser = resolve_parser("sqlite").unwrap();
+    let (st, se) = sqlite_parser.parse_schema(sqlite_schema).unwrap();
+    let sq = sqlite_parser
+        .parse_queries(sqlite_sql, &st, &se, "queries/users.sql")
+        .unwrap();
+    let sqlite_ir = SqlcxIR {
+        tables: st,
+        queries: sq,
+        enums: se,
+    };
+
+    for (lang, schema_gen, driver, expected_file, needle) in [
+        (
+            "typescript",
+            "typebox",
+            "better-sqlite3",
+            "users.queries.ts",
+            "db.prepare(querySql).all(...values)",
+        ),
+        (
+            "python",
+            "pydantic",
+            "sqlite3",
+            "users_queries.py",
+            "conn.execute(sql, tuple(values))",
+        ),
+        (
+            "go",
+            "structs",
+            "database-sql-sqlite",
+            "users.queries.go",
+            "q.db.QueryContext(ctx, queryBuf.String(), queryArgs...)",
+        ),
+        (
+            "rust",
+            "serde",
+            "sqlx-sqlite",
+            "users_queries.rs",
+            "sqlx::QueryBuilder<sqlx::Sqlite>",
+        ),
+    ] {
+        let plugin = resolve_language(lang, schema_gen, driver).unwrap();
+        let files = plugin
+            .generate(
+                &sqlite_ir,
+                &TargetConfig {
+                    language: lang.to_string(),
+                    out: "./out".to_string(),
+                    schema: schema_gen.to_string(),
+                    driver: driver.to_string(),
+                    overrides: std::collections::HashMap::new(),
+                },
+            )
+            .unwrap();
+        let file = files.iter().find(|f| f.path == expected_file).unwrap();
+        assert!(
+            file.content.contains(needle),
+            "expected `{needle}` for {lang}/{driver}, got:\n{}",
+            file.content
+        );
+    }
+}
+
+#[test]
+fn offline_linter_golden_snapshots() {
+    let schema = r#"
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  bio TEXT,
+  created_at TIMESTAMP NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE posts (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  title TEXT NOT NULL,
+  body TEXT NOT NULL
+);
+
+CREATE TABLE comments (
+  id SERIAL PRIMARY KEY,
+  post_id INTEGER NOT NULL,
+  body TEXT NOT NULL
+);
+
+CREATE TABLE stale_audit (
+  id SERIAL PRIMARY KEY,
+  event TEXT NOT NULL
+);
+"#;
+
+    let queries = r#"
+-- name: WipePosts :exec
+DELETE FROM posts;
+
+-- name: BadJoinStar :many
+SELECT * FROM users u INNER JOIN posts p ON u.id = p.user_id;
+
+-- name: ListCommentIds :many
+SELECT id FROM comments WHERE post_id = $1;
+
+-- name: DuplicateRangeParams :many
+SELECT id, email FROM users WHERE created_at > $1 AND created_at < $2;
+
+-- name: DuplicateOverrideParams :many
+-- @param $1 key
+-- @param $2 key
+SELECT id, email FROM users WHERE id = $1 OR email = $2;
+"#;
+
+    let report = lint_sql(
+        "postgres",
+        schema,
+        &[("queries/app.sql".to_string(), queries.to_string())],
+    )
+    .unwrap();
+    insta::assert_snapshot!("lint_report_human", report.format_human());
+    insta::assert_snapshot!(
+        "lint_report_json",
+        serde_json::to_string_pretty(&report).unwrap()
+    );
+}
+
+#[test]
+fn destructive_diff_safety_golden_snapshots() {
+    let from_sql = r#"
+CREATE TYPE role_kind AS ENUM ('owner', 'admin', 'member');
+CREATE TYPE old_status AS ENUM ('a', 'b');
+
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  email VARCHAR(255) NOT NULL,
+  score BIGINT NOT NULL,
+  bio TEXT,
+  legacy_code TEXT
+);
+
+CREATE TABLE deprecated_tokens (
+  id SERIAL PRIMARY KEY,
+  token TEXT NOT NULL
+);
+"#;
+
+    let to_sql = r#"
+CREATE TYPE role_kind AS ENUM ('owner', 'member');
+
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  email VARCHAR(64) NOT NULL,
+  score INTEGER NOT NULL,
+  bio TEXT NOT NULL,
+  tenant_id INTEGER NOT NULL
+);
+"#;
+
+    let diff = diff_schema_sql("postgres", from_sql, to_sql).unwrap();
+    let analysis = diff.analyze_destructive();
+    assert!(!analysis.safe);
+    insta::assert_snapshot!("destructive_safety_human", analysis.format_human());
+    insta::assert_snapshot!(
+        "destructive_safety_json",
+        serde_json::to_string_pretty(&analysis).unwrap()
     );
 }

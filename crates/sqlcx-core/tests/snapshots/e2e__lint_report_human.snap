@@ -1,0 +1,12 @@
+---
+source: crates/sqlcx-core/tests/e2e.rs
+expression: report.format_human()
+---
+error[missing_where_clause] (queries/app.sql query `WipePosts`): DELETE statement is missing a WHERE clause and would affect every row
+error[select_star_join] (queries/app.sql query `BadJoinStar`): avoid `SELECT *` across multi-table JOINs; list explicit qualified columns instead
+warning[duplicate_param_name] (queries/app.sql query `DuplicateOverrideParams`): duplicate @param name `key` assigned to $1, $2
+warning[duplicate_param_name] (queries/app.sql query `DuplicateRangeParams`): duplicate inferred parameter name `created_at` (auto-renamed to `created_at_1`, `created_at_2`); add explicit `-- @param` annotations
+warning[unused_table] (table `stale_audit`): table `stale_audit` is never referenced by any query
+warning[unused_column] (column `comments.body`): column `comments.body` is never referenced by any query
+
+Summary: 2 error(s), 4 warning(s) (6 total)

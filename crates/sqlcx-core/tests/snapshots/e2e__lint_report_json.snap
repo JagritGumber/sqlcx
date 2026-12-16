@@ -1,0 +1,54 @@
+---
+source: crates/sqlcx-core/tests/e2e.rs
+expression: "serde_json::to_string_pretty(&report).unwrap()"
+---
+{
+  "summary": {
+    "total": 6,
+    "errors": 2,
+    "warnings": 4
+  },
+  "findings": [
+    {
+      "rule": "missing_where_clause",
+      "severity": "error",
+      "file": "queries/app.sql",
+      "query": "WipePosts",
+      "message": "DELETE statement is missing a WHERE clause and would affect every row"
+    },
+    {
+      "rule": "select_star_join",
+      "severity": "error",
+      "file": "queries/app.sql",
+      "query": "BadJoinStar",
+      "message": "avoid `SELECT *` across multi-table JOINs; list explicit qualified columns instead"
+    },
+    {
+      "rule": "duplicate_param_name",
+      "severity": "warning",
+      "file": "queries/app.sql",
+      "query": "DuplicateOverrideParams",
+      "message": "duplicate @param name `key` assigned to $1, $2"
+    },
+    {
+      "rule": "duplicate_param_name",
+      "severity": "warning",
+      "file": "queries/app.sql",
+      "query": "DuplicateRangeParams",
+      "message": "duplicate inferred parameter name `created_at` (auto-renamed to `created_at_1`, `created_at_2`); add explicit `-- @param` annotations"
+    },
+    {
+      "rule": "unused_table",
+      "severity": "warning",
+      "table": "stale_audit",
+      "message": "table `stale_audit` is never referenced by any query"
+    },
+    {
+      "rule": "unused_column",
+      "severity": "warning",
+      "table": "comments",
+      "column": "body",
+      "message": "column `comments.body` is never referenced by any query"
+    }
+  ]
+}

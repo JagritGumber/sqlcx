@@ -1433,3 +1433,104 @@ fn cli_diff_errors_cleanly_on_missing_path_or_unknown_parser() {
     assert!(!bad_parser.status.success());
     assert!(String::from_utf8_lossy(&bad_parser.stderr).contains("unknown parser"));
 }
+
+#[test]
+fn cli_diff_check_destructive_passes_safe_and_fails_breaking_migrations() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("v1.sql"),
+        r#"
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  email VARCHAR(255) NOT NULL,
+  score BIGINT NOT NULL,
+  legacy_col TEXT
+);
+CREATE TABLE old_logs (
+  id SERIAL PRIMARY KEY
+);
+"#,
+    )
+    .unwrap();
+
+    // Safe additive + widening change
+    std::fs::write(
+        dir.path().join("v2_safe.sql"),
+        r#"
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  email TEXT NOT NULL,
+  score BIGINT NOT NULL,
+  legacy_col TEXT,
+  nickname TEXT,
+  verified BOOLEAN NOT NULL DEFAULT FALSE
+);
+CREATE TABLE old_logs (
+  id SERIAL PRIMARY KEY
+);
+CREATE TABLE projects (
+  id SERIAL PRIMARY KEY,
+  name TEXT NOT NULL
+);
+"#,
+    )
+    .unwrap();
+
+    // Destructive changes: DROP TABLE, DROP COLUMN, type narrowing, NOT NULL without default
+    std::fs::write(
+        dir.path().join("v2_breaking.sql"),
+        r#"
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  email VARCHAR(64) NOT NULL,
+  score INTEGER NOT NULL,
+  org_id INTEGER NOT NULL
+);
+"#,
+    )
+    .unwrap();
+
+    let safe_out = sqlcx_bin()
+        .args([
+            "diff",
+            "v1.sql",
+            "v2_safe.sql",
+            "--parser",
+            "postgres",
+            "--check-destructive",
+        ])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        safe_out.status.success(),
+        "expected safe diff to pass, stderr: {}",
+        String::from_utf8_lossy(&safe_out.stderr)
+    );
+
+    let breaking_out = sqlcx_bin()
+        .args([
+            "diff",
+            "v1.sql",
+            "v2_breaking.sql",
+            "--parser",
+            "postgres",
+            "--json",
+            "--check-destructive",
+        ])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        !breaking_out.status.success(),
+        "expected breaking diff to fail with --check-destructive"
+    );
+    // Stdout remains valid JSON
+    let json_val: serde_json::Value = serde_json::from_slice(&breaking_out.stdout).unwrap();
+    assert_eq!(json_val["hasChanges"], true);
+    let stderr = String::from_utf8_lossy(&breaking_out.stderr);
+    assert!(stderr.contains("[drop_table]"), "{stderr}");
+    assert!(stderr.contains("[drop_column]"), "{stderr}");
+    assert!(stderr.contains("[type_narrowing]"), "{stderr}");
+    assert!(stderr.contains("[not_null_without_default]"), "{stderr}");
+}

@@ -9,6 +9,7 @@
 //! - Dialect-aware SQL migration plan with destructive-change flags and warnings
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -154,6 +155,98 @@ pub struct SchemaDiffSummary {
     pub has_destructive_changes: bool,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum DestructiveKind {
+    DropTable,
+    DropColumn,
+    DropEnum,
+    EnumValueRemoved,
+    TypeNarrowing,
+    NotNullWithoutDefault,
+    SetNotNull,
+}
+
+impl DestructiveKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::DropTable => "drop_table",
+            Self::DropColumn => "drop_column",
+            Self::DropEnum => "drop_enum",
+            Self::EnumValueRemoved => "enum_value_removed",
+            Self::TypeNarrowing => "type_narrowing",
+            Self::NotNullWithoutDefault => "not_null_without_default",
+            Self::SetNotNull => "set_not_null",
+        }
+    }
+}
+
+impl fmt::Display for DestructiveKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum SafetySeverity {
+    High,
+    Medium,
+}
+
+impl fmt::Display for SafetySeverity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::High => f.write_str("high"),
+            Self::Medium => f.write_str("medium"),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DestructiveFinding {
+    pub kind: DestructiveKind,
+    pub severity: SafetySeverity,
+    pub target: String,
+    pub message: String,
+}
+
+impl fmt::Display for DestructiveFinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "[{}] ({}) `{}`: {}",
+            self.kind, self.severity, self.target, self.message
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DestructiveAnalysis {
+    pub safe: bool,
+    pub destructive_count: usize,
+    pub findings: Vec<DestructiveFinding>,
+}
+
+impl DestructiveAnalysis {
+    pub fn format_human(&self) -> String {
+        if self.safe {
+            return "Destructive safety check passed: no breaking schema operations detected.\n"
+                .to_string();
+        }
+        let mut out = format!(
+            "Destructive safety check failed: {} breaking operation(s) detected:\n",
+            self.destructive_count
+        );
+        for finding in &self.findings {
+            out.push_str(&format!("  - {finding}\n"));
+        }
+        out
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SchemaDiff {
@@ -168,6 +261,11 @@ pub struct SchemaDiff {
 impl SchemaDiff {
     pub fn is_empty(&self) -> bool {
         !self.has_changes
+    }
+
+    /// Run the destructive migration safety analyzer over this diff.
+    pub fn analyze_destructive(&self) -> DestructiveAnalysis {
+        analyze_destructive_changes(self)
     }
 
     /// Format a deterministic, human-readable diff summary and migration plan.
@@ -374,6 +472,17 @@ fn to_diff_enum(enum_def: &EnumDef) -> DiffEnum {
     }
 }
 
+fn extract_type_dims(raw: &str) -> Option<Vec<u32>> {
+    let start = raw.find('(')?;
+    let end = raw[start + 1..].find(')')?;
+    let inner = &raw[start + 1..start + 1 + end];
+    let dims: Option<Vec<u32>> = inner
+        .split(',')
+        .map(|part| part.trim().parse::<u32>().ok())
+        .collect();
+    dims.filter(|d| !d.is_empty())
+}
+
 fn canonical_type_signature(col: &ColumnDef) -> String {
     if let Some(values) = &col.sql_type.enum_values {
         let quoted: Vec<String> = values
@@ -381,6 +490,27 @@ fn canonical_type_signature(col: &ColumnDef) -> String {
             .map(|v| format!("'{}'", v.replace('\'', "''")))
             .collect();
         return format!("enum({})", quoted.join(", "));
+    }
+    col.sql_type.normalized.to_lowercase()
+}
+
+fn detailed_type_signature(col: &ColumnDef) -> String {
+    if col.sql_type.enum_values.is_some() {
+        return canonical_type_signature(col);
+    }
+    if let Some(dims) = extract_type_dims(&col.sql_type.raw) {
+        let dim_str: Vec<String> = dims.iter().map(u32::to_string).collect();
+        let base = col
+            .sql_type
+            .normalized
+            .trim_end_matches("[]")
+            .to_lowercase();
+        let arr = if col.sql_type.normalized.ends_with("[]") {
+            "[]"
+        } else {
+            ""
+        };
+        return format!("{base}({}){arr}", dim_str.join(", "));
     }
     col.sql_type.normalized.to_lowercase()
 }
@@ -481,10 +611,27 @@ fn diff_table_pair(from_table: &TableDef, to_table: &TableDef) -> Option<TableCh
             Some(from_c) => {
                 let from_sig = canonical_type_signature(from_c);
                 let to_sig = canonical_type_signature(to_c);
+                let from_dims = extract_type_dims(&from_c.sql_type.raw);
+                let to_dims = extract_type_dims(&to_c.sql_type.raw);
                 let type_change = if from_sig != to_sig {
+                    let from_str = if from_dims.is_some() {
+                        detailed_type_signature(from_c)
+                    } else {
+                        from_sig
+                    };
+                    let to_str = if to_dims.is_some() {
+                        detailed_type_signature(to_c)
+                    } else {
+                        to_sig
+                    };
                     Some(TypeChange {
-                        from: from_sig,
-                        to: to_sig,
+                        from: from_str,
+                        to: to_str,
+                    })
+                } else if from_dims != to_dims {
+                    Some(TypeChange {
+                        from: detailed_type_signature(from_c),
+                        to: detailed_type_signature(to_c),
                     })
                 } else {
                     None
@@ -849,12 +996,19 @@ fn build_migration_plan(
             match dialect {
                 "postgres" => {
                     if let Some(tc) = &col_ch.type_change {
+                        let narrowing = is_type_narrowing(&tc.from, &tc.to);
+                        if narrowing {
+                            warnings.push(format!(
+                                "changing column `{}.{}` from `{}` to `{}` narrows or alters the type and may truncate or fail on existing data",
+                                ch.name, col_ch.name, tc.from, tc.to
+                            ));
+                        }
                         statements.push(MigrationStatement {
                             sql: format!(
                                 "ALTER TABLE {} ALTER COLUMN {} TYPE {};",
                                 tbl_ident, col_ident, to_raw_type
                             ),
-                            destructive: false,
+                            destructive: narrowing,
                             description: format!(
                                 "Change type of {}.{} ({} -> {})",
                                 ch.name, col_ch.name, tc.from, tc.to
@@ -895,6 +1049,18 @@ fn build_migration_plan(
                 }
                 "mysql" => {
                     if col_ch.type_change.is_some() || col_ch.nullability_change.is_some() {
+                        let narrowing = col_ch
+                            .type_change
+                            .as_ref()
+                            .is_some_and(|tc| is_type_narrowing(&tc.from, &tc.to));
+                        if let Some(tc) = &col_ch.type_change
+                            && narrowing
+                        {
+                            warnings.push(format!(
+                                "changing column `{}.{}` from `{}` to `{}` narrows or alters the type and may truncate or fail on existing data",
+                                ch.name, col_ch.name, tc.from, tc.to
+                            ));
+                        }
                         if col_ch
                             .nullability_change
                             .as_ref()
@@ -911,7 +1077,7 @@ fn build_migration_plan(
                                 "ALTER TABLE {} MODIFY COLUMN {} {} {};",
                                 tbl_ident, col_ident, to_raw_type, null_kw
                             ),
-                            destructive: false,
+                            destructive: narrowing,
                             description: format!("Modify column {}.{}", ch.name, col_ch.name),
                         });
                     }
@@ -1079,6 +1245,354 @@ pub fn diff_schema_sql(parser_name: &str, from_sql: &str, to_sql: &str) -> Resul
         &to_tables,
         &to_enums,
     ))
+}
+
+// -- Destructive migration safety analyzer ------------------------------------
+
+fn strip_type_dims_and_array(s: &str) -> (String, Option<Vec<u32>>, bool) {
+    let trimmed = s.trim().to_lowercase();
+    let (without_arr, is_array) = match trimmed.strip_suffix("[]") {
+        Some(inner) => (inner.trim(), true),
+        None => (trimmed.as_str(), false),
+    };
+    let dims = extract_type_dims(without_arr);
+    let base = without_arr
+        .find('(')
+        .map(|i| without_arr[..i].trim())
+        .unwrap_or(without_arr)
+        .to_string();
+    (base, dims, is_array)
+}
+
+fn int_width_rank(base: &str) -> Option<u8> {
+    match base {
+        "tinyint" => Some(1),
+        "smallint" | "int2" | "smallserial" => Some(2),
+        "mediumint" => Some(3),
+        "int" | "integer" | "int4" | "serial" => Some(4),
+        "bigint" | "int8" | "bigserial" => Some(5),
+        _ => None,
+    }
+}
+
+fn float_width_rank(base: &str) -> Option<u8> {
+    match base {
+        "real" | "float4" | "float" => Some(1),
+        "double" | "double precision" | "float8" => Some(2),
+        "decimal" | "numeric" => Some(3),
+        _ => None,
+    }
+}
+
+fn text_width_rank(base: &str) -> Option<u8> {
+    match base {
+        "char" | "character" | "nchar" => Some(1),
+        "varchar" | "character varying" | "nvarchar" => Some(2),
+        "tinytext" => Some(2),
+        "text" | "clob" => Some(4),
+        "mediumtext" => Some(5),
+        "longtext" => Some(6),
+        _ => None,
+    }
+}
+
+fn temporal_rank(base: &str) -> Option<u8> {
+    match base {
+        "time" | "timetz" | "time without time zone" | "time with time zone" => Some(1),
+        "date" => Some(2),
+        "timestamp" | "datetime" | "timestamp without time zone" => Some(3),
+        "timestamptz" | "timestamp with time zone" => Some(4),
+        _ => None,
+    }
+}
+
+fn parse_inline_enum_values(sig: &str) -> Option<Vec<String>> {
+    let trimmed = sig.trim();
+    let inner = trimmed
+        .strip_prefix("enum(")
+        .and_then(|s| s.strip_suffix(')'))?;
+    let mut vals = Vec::new();
+    let mut current = String::new();
+    let mut in_quote = false;
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quote {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    current.push('\'');
+                    chars.next();
+                } else {
+                    in_quote = false;
+                    vals.push(std::mem::take(&mut current));
+                }
+            } else {
+                current.push(c);
+            }
+        } else if c == '\'' {
+            in_quote = true;
+        }
+    }
+    Some(vals)
+}
+
+/// Classify whether changing a column from `from_type` to `to_type` narrows the
+/// value domain or changes to an incompatible type that can fail or truncate data.
+pub fn is_type_narrowing(from_type: &str, to_type: &str) -> bool {
+    let from_norm = from_type.trim().to_lowercase();
+    let to_norm = to_type.trim().to_lowercase();
+    if from_norm == to_norm {
+        return false;
+    }
+
+    // Inline MySQL ENUM comparison: removing any existing variant is narrowing.
+    if let (Some(from_vals), Some(to_vals)) = (
+        parse_inline_enum_values(&from_norm),
+        parse_inline_enum_values(&to_norm),
+    ) {
+        let to_set: BTreeSet<&str> = to_vals.iter().map(String::as_str).collect();
+        return from_vals.iter().any(|v| !to_set.contains(v.as_str()));
+    }
+
+    let (from_base, from_dims, from_arr) = strip_type_dims_and_array(&from_norm);
+    let (to_base, to_dims, to_arr) = strip_type_dims_and_array(&to_norm);
+
+    // Array-ness mismatch (e.g. `text[]` -> `text` or `text` -> `text[]`) is breaking.
+    if from_arr != to_arr {
+        return true;
+    }
+
+    // Integer -> Integer
+    if let (Some(fr), Some(tr)) = (int_width_rank(&from_base), int_width_rank(&to_base)) {
+        return tr < fr;
+    }
+
+    // Integer -> Float/Decimal is safe widening; Float/Decimal -> Integer narrows.
+    if int_width_rank(&from_base).is_some() && float_width_rank(&to_base).is_some() {
+        return false;
+    }
+    if float_width_rank(&from_base).is_some() && int_width_rank(&to_base).is_some() {
+        return true;
+    }
+
+    // Float/Decimal -> Float/Decimal
+    if let (Some(fr), Some(tr)) = (float_width_rank(&from_base), float_width_rank(&to_base)) {
+        if tr < fr {
+            return true;
+        }
+        if fr == tr
+            && let (Some(fd), Some(td)) = (&from_dims, &to_dims)
+        {
+            let fp = fd.first().copied().unwrap_or(0);
+            let tp = td.first().copied().unwrap_or(0);
+            let fs = fd.get(1).copied().unwrap_or(0);
+            let ts = td.get(1).copied().unwrap_or(0);
+            return tp < fp || ts < fs;
+        }
+        return false;
+    }
+
+    // Text/Varchar/Char -> Text/Varchar/Char
+    if let (Some(fr), Some(tr)) = (text_width_rank(&from_base), text_width_rank(&to_base)) {
+        // Bounded char/varchar -> unbounded text/mediumtext/longtext is widening.
+        if fr <= 2 && tr >= 4 {
+            return false;
+        }
+        // Unbounded text -> bounded varchar/char is narrowing.
+        if fr >= 4 && tr <= 2 {
+            return true;
+        }
+        // Bounded length comparison (e.g. varchar(255) -> varchar(64))
+        if let (Some(fd), Some(td)) = (&from_dims, &to_dims) {
+            let fl = fd.first().copied().unwrap_or(0);
+            let tl = td.first().copied().unwrap_or(0);
+            if tl < fl {
+                return true;
+            }
+            if tl > fl {
+                return false;
+            }
+        }
+        // Unbounded varchar -> bounded varchar(N) is narrowing
+        if from_dims.is_none() && to_dims.is_some() && fr >= 2 {
+            return true;
+        }
+        return tr < fr;
+    }
+
+    // Temporal types
+    if let (Some(fr), Some(tr)) = (temporal_rank(&from_base), temporal_rank(&to_base)) {
+        // time <-> date is incompatible even though date has higher rank
+        if (fr == 1 && tr == 2) || (fr == 2 && tr == 1) {
+            return true;
+        }
+        return tr < fr;
+    }
+
+    // JSON <-> JSONB are equivalent storage representations
+    if matches!(from_base.as_str(), "json" | "jsonb")
+        && matches!(to_base.as_str(), "json" | "jsonb")
+    {
+        return false;
+    }
+
+    // Boolean aliases (`bool`, `boolean`, `tinyint(1)`)
+    if matches!(from_base.as_str(), "bool" | "boolean")
+        && matches!(to_base.as_str(), "bool" | "boolean")
+    {
+        return false;
+    }
+
+    // UUID -> unbounded text is safe widening; reverse narrows
+    if from_base == "uuid" && matches!(to_base.as_str(), "text" | "mediumtext" | "longtext") {
+        return false;
+    }
+
+    // Binary width hierarchy (MySQL blobs)
+    let blob_rank = |b: &str| match b {
+        "tinyblob" => Some(1u8),
+        "blob" | "bytea" | "binary" | "varbinary" => Some(2),
+        "mediumblob" => Some(3),
+        "longblob" => Some(4),
+        _ => None,
+    };
+    if let (Some(fr), Some(tr)) = (blob_rank(&from_base), blob_rank(&to_base)) {
+        return tr < fr;
+    }
+
+    // Any other cross-category or unrecognized type change is treated conservatively as breaking.
+    true
+}
+
+/// Analyze a [`SchemaDiff`] and classify all destructive or breaking migration operations.
+pub fn analyze_destructive_changes(diff: &SchemaDiff) -> DestructiveAnalysis {
+    let mut findings = Vec::new();
+
+    // 1. DROP TABLE
+    for table_name in &diff.tables.dropped {
+        findings.push(DestructiveFinding {
+            kind: DestructiveKind::DropTable,
+            severity: SafetySeverity::High,
+            target: table_name.clone(),
+            message: format!("dropping table `{table_name}` deletes all stored rows"),
+        });
+    }
+
+    // 2. DROP TYPE (enum) & enum value removal
+    for enum_name in &diff.enums.dropped {
+        findings.push(DestructiveFinding {
+            kind: DestructiveKind::DropEnum,
+            severity: SafetySeverity::High,
+            target: enum_name.clone(),
+            message: format!("dropping enum `{enum_name}` breaks columns referencing it"),
+        });
+    }
+    for enum_ch in &diff.enums.altered {
+        if !enum_ch.removed_values.is_empty() {
+            findings.push(DestructiveFinding {
+                kind: DestructiveKind::EnumValueRemoved,
+                severity: SafetySeverity::High,
+                target: enum_ch.name.clone(),
+                message: format!(
+                    "removing enum value(s) [{}] from `{}` fails if existing rows use them",
+                    enum_ch.removed_values.join(", "),
+                    enum_ch.name
+                ),
+            });
+        }
+    }
+
+    // 3. Altered tables: DROP COLUMN, NOT NULL without DEFAULT, TypeNarrowing, SET NOT NULL
+    for tbl in &diff.tables.altered {
+        for col_name in &tbl.dropped_columns {
+            findings.push(DestructiveFinding {
+                kind: DestructiveKind::DropColumn,
+                severity: SafetySeverity::High,
+                target: format!("{}.{}", tbl.name, col_name),
+                message: format!(
+                    "dropping column `{}.{}` permanently discards column data",
+                    tbl.name, col_name
+                ),
+            });
+        }
+
+        for col in &tbl.added_columns {
+            if !col.nullable && !col.has_default {
+                findings.push(DestructiveFinding {
+                    kind: DestructiveKind::NotNullWithoutDefault,
+                    severity: SafetySeverity::High,
+                    target: format!("{}.{}", tbl.name, col.name),
+                    message: format!(
+                        "adding NOT NULL column `{}.{}` without a DEFAULT fails on non-empty tables",
+                        tbl.name, col.name
+                    ),
+                });
+            }
+        }
+
+        for col_ch in &tbl.altered_columns {
+            let target = format!("{}.{}", tbl.name, col_ch.name);
+
+            if let Some(tc) = &col_ch.type_change
+                && is_type_narrowing(&tc.from, &tc.to)
+            {
+                findings.push(DestructiveFinding {
+                    kind: DestructiveKind::TypeNarrowing,
+                    severity: SafetySeverity::High,
+                    target: target.clone(),
+                    message: format!(
+                        "narrowing or incompatible type change on `{target}` (`{}` -> `{}`)",
+                        tc.from, tc.to
+                    ),
+                });
+            }
+
+            if let Some(nc) = &col_ch.nullability_change
+                && nc.from_nullable
+                && !nc.to_nullable
+            {
+                let has_new_default = col_ch
+                    .default_change
+                    .as_ref()
+                    .is_some_and(|dc| dc.to_has_default);
+                if has_new_default {
+                    findings.push(DestructiveFinding {
+                        kind: DestructiveKind::SetNotNull,
+                        severity: SafetySeverity::Medium,
+                        target,
+                        message: format!(
+                            "setting `{}.{}` to NOT NULL fails if existing rows contain NULL",
+                            tbl.name, col_ch.name
+                        ),
+                    });
+                } else {
+                    findings.push(DestructiveFinding {
+                        kind: DestructiveKind::NotNullWithoutDefault,
+                        severity: SafetySeverity::High,
+                        target,
+                        message: format!(
+                            "tightening `{}.{}` to NOT NULL without a DEFAULT fails if existing rows contain NULL",
+                            tbl.name, col_ch.name
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    findings.sort_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.target.cmp(&b.target))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+
+    let destructive_count = findings.len();
+    DestructiveAnalysis {
+        safe: destructive_count == 0,
+        destructive_count,
+        findings,
+    }
 }
 
 // -- Tests --------------------------------------------------------------------
@@ -1344,5 +1858,131 @@ CREATE TABLE "order" (
         let sql = diff.format_migration_sql();
         assert!(sql.contains("CREATE TABLE \"order\""));
         assert!(sql.contains("\"select\" TEXT NOT NULL"));
+    }
+
+    #[test]
+    fn destructive_analyzer_classifies_drop_narrowing_and_not_null_without_default() {
+        let from_sql = r#"
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  email VARCHAR(255) NOT NULL,
+  score BIGINT NOT NULL,
+  bio TEXT,
+  legacy_flag BOOLEAN
+);
+CREATE TABLE old_sessions (
+  id SERIAL PRIMARY KEY
+);
+"#;
+        let to_sql = r#"
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  email VARCHAR(64) NOT NULL,
+  score INTEGER NOT NULL,
+  bio TEXT NOT NULL,
+  org_id INTEGER NOT NULL
+);
+"#;
+        let diff = diff_schema_sql("postgres", from_sql, to_sql).unwrap();
+        let analysis = diff.analyze_destructive();
+        assert!(!analysis.safe);
+
+        let kinds: Vec<(DestructiveKind, &str)> = analysis
+            .findings
+            .iter()
+            .map(|f| (f.kind, f.target.as_str()))
+            .collect();
+        assert!(
+            kinds.contains(&(DestructiveKind::DropTable, "old_sessions")),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(DestructiveKind::DropColumn, "users.legacy_flag")),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(DestructiveKind::TypeNarrowing, "users.email")),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(DestructiveKind::TypeNarrowing, "users.score")),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(DestructiveKind::NotNullWithoutDefault, "users.org_id")),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(DestructiveKind::NotNullWithoutDefault, "users.bio")),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn destructive_analyzer_allows_safe_additive_and_widening_migrations() {
+        let from_sql = r#"
+CREATE TYPE user_status AS ENUM ('active', 'inactive');
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  code VARCHAR(32) NOT NULL,
+  score INTEGER NOT NULL,
+  email TEXT NOT NULL,
+  created_on DATE NOT NULL
+);
+"#;
+        let to_sql = r#"
+CREATE TYPE user_status AS ENUM ('active', 'inactive', 'pending');
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  code VARCHAR(128) NOT NULL,
+  score BIGINT NOT NULL,
+  email TEXT,
+  created_on TIMESTAMPTZ NOT NULL,
+  nickname TEXT,
+  verified BOOLEAN NOT NULL DEFAULT FALSE
+);
+CREATE TABLE projects (
+  id SERIAL PRIMARY KEY,
+  name TEXT NOT NULL
+);
+"#;
+        let diff = diff_schema_sql("postgres", from_sql, to_sql).unwrap();
+        let analysis = diff.analyze_destructive();
+        assert!(
+            analysis.safe,
+            "unexpected findings: {:?}",
+            analysis.findings
+        );
+        assert_eq!(analysis.destructive_count, 0);
+        assert!(analysis.format_human().contains("safety check passed"));
+    }
+
+    #[test]
+    fn type_narrowing_rules_cover_numeric_string_temporal_and_inline_enums() {
+        // Narrowing
+        assert!(is_type_narrowing("bigint", "integer"));
+        assert!(is_type_narrowing("integer", "smallint"));
+        assert!(is_type_narrowing("double precision", "real"));
+        assert!(is_type_narrowing("numeric(12, 4)", "numeric(8, 2)"));
+        assert!(is_type_narrowing("double precision", "integer"));
+        assert!(is_type_narrowing("text", "varchar(64)"));
+        assert!(is_type_narrowing("varchar(255)", "varchar(64)"));
+        assert!(is_type_narrowing("timestamptz", "date"));
+        assert!(is_type_narrowing("text", "integer"));
+        assert!(is_type_narrowing("text[]", "text"));
+        assert!(is_type_narrowing("enum('a', 'b', 'c')", "enum('a', 'b')"));
+
+        // Safe widening
+        assert!(!is_type_narrowing("smallint", "integer"));
+        assert!(!is_type_narrowing("integer", "bigint"));
+        assert!(!is_type_narrowing("integer", "double precision"));
+        assert!(!is_type_narrowing("real", "double precision"));
+        assert!(!is_type_narrowing("numeric(8, 2)", "numeric(12, 4)"));
+        assert!(!is_type_narrowing("varchar(64)", "varchar(255)"));
+        assert!(!is_type_narrowing("varchar(255)", "text"));
+        assert!(!is_type_narrowing("date", "timestamptz"));
+        assert!(!is_type_narrowing("json", "jsonb"));
+        assert!(!is_type_narrowing("uuid", "text"));
+        assert!(!is_type_narrowing("enum('a', 'b')", "enum('a', 'b', 'c')"));
     }
 }

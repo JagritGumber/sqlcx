@@ -40,7 +40,7 @@ static MULTI_WORD_TZ_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static COL_TYPE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)^(?:(?:"[^"]+"|\w+)\.)?(?:"([^"]+)"|(\w+))(?:\s*\([^)]*\))?(\[\])?"#).unwrap()
+    Regex::new(r#"(?i)^(?:(?:"[^"]+"|\w+)\.)?(?:"([^"]+)"|(\w+))(\s*\([^)]*\))?(\[\])?"#).unwrap()
 });
 
 static PARAM_INDEX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$(\d+)").unwrap());
@@ -97,6 +97,10 @@ fn is_serial(normalized: &str) -> bool {
     matches!(normalized, "smallserial" | "serial" | "bigserial")
 }
 
+fn strip_type_params(s: &str) -> &str {
+    s.find('(').map(|i| s[..i].trim()).unwrap_or(s.trim())
+}
+
 fn resolve_sql_type(raw: &str, enum_names: &HashSet<String>) -> SqlType {
     let trimmed = raw.trim();
 
@@ -105,7 +109,7 @@ fn resolve_sql_type(raw: &str, enum_names: &HashSet<String>) -> SqlType {
         let element = resolve_sql_type(base_raw, enum_names);
         return SqlType {
             raw: trimmed.to_string(),
-            normalized: trimmed.to_lowercase(),
+            normalized: format!("{}[]", element.normalized),
             category: element.category.clone(),
             element_type: Some(Box::new(element)),
             enum_name: None,
@@ -114,7 +118,7 @@ fn resolve_sql_type(raw: &str, enum_names: &HashSet<String>) -> SqlType {
         };
     }
 
-    let normalized = trimmed.to_lowercase();
+    let normalized = strip_type_params(trimmed).to_lowercase();
 
     if let Some(cat) = type_category(&normalized) {
         return SqlType {
@@ -237,11 +241,12 @@ fn parse_column_line(line: &str, enum_names: &HashSet<String>) -> Option<ParsedC
         && let Some(cap) = COL_TYPE_RE.captures(after_name)
     {
         let base = cap.get(1).or_else(|| cap.get(2)).unwrap().as_str();
-        let is_array = cap.get(3).is_some();
+        let params_part = cap.get(3).map(|m| m.as_str().trim()).unwrap_or("");
+        let is_array = cap.get(4).is_some();
         raw_type = Some(if is_array {
-            format!("{base}[]")
+            format!("{base}{params_part}[]")
         } else {
-            base.to_string()
+            format!("{base}{params_part}")
         });
         matched_len = cap[0].len();
     }

@@ -52,6 +52,9 @@ enum Commands {
         /// Output only the generated SQL migration plan to stdout
         #[arg(long, conflicts_with = "json")]
         sql: bool,
+        /// Fail with a non-zero exit code if destructive or breaking migration operations are detected
+        #[arg(long)]
+        check_destructive: bool,
     },
     /// Scaffold a new sqlcx project
     Init,
@@ -100,6 +103,7 @@ fn run(cli: Cli) -> sqlcx_core::error::Result<()> {
             parser,
             json,
             sql,
+            check_destructive,
         } => {
             let cwd = std::env::current_dir()?;
             let diff = diff_schema_paths(&from, &to, parser.as_deref(), &cwd)?;
@@ -109,6 +113,16 @@ fn run(cli: Cli) -> sqlcx_core::error::Result<()> {
                 print!("{}", diff.format_migration_sql());
             } else {
                 print!("{}", diff.format_human());
+            }
+            if check_destructive {
+                let analysis = diff.analyze_destructive();
+                if !analysis.safe {
+                    eprint!("{}", analysis.format_human());
+                    return Err(sqlcx_core::error::SqlcxError::Migrate(format!(
+                        "destructive safety check failed: {} breaking operation(s) detected",
+                        analysis.destructive_count
+                    )));
+                }
             }
             Ok(())
         }

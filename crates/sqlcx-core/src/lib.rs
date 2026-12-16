@@ -2,6 +2,7 @@ pub mod annotations;
 pub mod cache;
 pub mod config;
 pub mod error;
+pub mod formatter;
 pub mod generator;
 pub mod ir;
 pub mod linter;

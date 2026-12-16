@@ -8,6 +8,6 @@ pub mod pipeline;
 
 pub use pipeline::{
     CommandBreakdown, InspectQuerySignature, InspectReport, InspectSummary, InspectTargetSummary,
-    PipelineMode, StatsReport, StatsSummary, TargetStats, diff_schema_paths, inspect_project,
-    lint_project, run_pipeline, run_pipeline_with_mode, stats_project,
+    PipelineMode, StatsReport, StatsSummary, TargetStats, diff_schema_paths, format_sql_paths,
+    inspect_project, lint_project, run_pipeline, run_pipeline_with_mode, stats_project,
 };

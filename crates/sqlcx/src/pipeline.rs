@@ -5,6 +5,7 @@ use sqlcx_core::{
     cache::{SqlFile, compute_hash, read_cache, write_cache},
     config::{SqlcxConfig, TargetConfig, load_config},
     error::SqlcxError,
+    formatter::{FormatFileResult, FormatReport, format_sql_file},
     generator::{GeneratedFile, resolve_language},
     ir::{ColumnDef, EnumDef, ParamDef, QueryCommand, SqlcxIR, TableDef},
     linter::{LintReport, LintRule, lint_sql},
@@ -682,6 +683,103 @@ fn load_schema_sql_from_path(path: &Path) -> sqlcx_core::error::Result<String> {
         combined.push_str(&content);
     }
     Ok(combined)
+}
+
+/// Format SQL files in place (or verify formatting in `--check` mode without disk writes).
+///
+/// When `paths` is empty, formats all query `.sql` files discovered via `sqlcx.toml`.
+/// When `paths` is provided, formats the given `.sql` files or directories recursively.
+pub fn format_sql_paths(
+    cwd: &Path,
+    paths: &[PathBuf],
+    check: bool,
+) -> sqlcx_core::error::Result<FormatReport> {
+    let target_files: Vec<PathBuf> = if paths.is_empty() {
+        let config = load_config(cwd)?;
+        validate_config(&config)?;
+        let sql_dir = resolve_path(cwd, &config.sql);
+        if !sql_dir.exists() {
+            return Err(SqlcxError::ConfigInvalid(format!(
+                "SQL directory does not exist: {}",
+                sql_dir.display()
+            )));
+        }
+        let sql_dir_canon = std::fs::canonicalize(&sql_dir).unwrap_or_else(|_| sql_dir.clone());
+        let mut excluded_dirs = Vec::new();
+        let default_migrations = sql_dir_canon.join("migrations");
+        if default_migrations.exists() {
+            excluded_dirs
+                .push(std::fs::canonicalize(&default_migrations).unwrap_or(default_migrations));
+        }
+        if let Some(mig) = &config.migrate {
+            let mig_dir = resolve_path(cwd, &mig.dir);
+            if mig_dir.exists() {
+                excluded_dirs.push(std::fs::canonicalize(&mig_dir).unwrap_or(mig_dir));
+            }
+        }
+        let all_sql = collect_sql_files(&sql_dir_canon, &excluded_dirs)?;
+        let sql_file_structs: Vec<SqlFile> = all_sql
+            .iter()
+            .map(|p| -> sqlcx_core::error::Result<SqlFile> {
+                Ok(SqlFile {
+                    path: p.to_string_lossy().into_owned(),
+                    content: std::fs::read_to_string(p)?,
+                })
+            })
+            .collect::<sqlcx_core::error::Result<Vec<_>>>()?;
+        let queries_dir = sql_dir_canon.join("queries");
+        let (_, query_files) = partition_sql_files(&queries_dir, &sql_file_structs);
+        query_files
+    } else {
+        let mut collected = Vec::new();
+        for raw in paths {
+            let resolved = if raw.is_absolute() {
+                raw.clone()
+            } else {
+                cwd.join(raw)
+            };
+            if !resolved.exists() {
+                return Err(SqlcxError::ConfigInvalid(format!(
+                    "SQL path does not exist: {}",
+                    resolved.display()
+                )));
+            }
+            if resolved.is_file() {
+                collected.push(std::fs::canonicalize(&resolved).unwrap_or(resolved));
+            } else if resolved.is_dir() {
+                let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+                collected.extend(collect_sql_files(&canon, &[])?);
+            }
+        }
+        collected.sort();
+        collected.dedup();
+        collected
+    };
+
+    let cwd_canon = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let mut results = Vec::with_capacity(target_files.len());
+    let mut changed_files = 0usize;
+
+    for file_path in &target_files {
+        let original = std::fs::read_to_string(file_path)?;
+        let formatted = format_sql_file(&original);
+        let changed = formatted != original;
+        if changed {
+            changed_files += 1;
+            if !check {
+                std::fs::write(file_path, &formatted)?;
+            }
+        }
+        let rel = display_relative_path(&cwd_canon, &file_path.to_string_lossy());
+        results.push(FormatFileResult { path: rel, changed });
+    }
+
+    Ok(FormatReport {
+        check,
+        checked_files: results.len(),
+        changed_files,
+        files: results,
+    })
 }
 
 /// Compare two SQL schema paths (files or directories) completely offline and

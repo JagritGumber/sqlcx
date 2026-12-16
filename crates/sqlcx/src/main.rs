@@ -9,8 +9,8 @@ use sqlcx_core::config::SqlcxConfig;
 #[cfg(feature = "migrate")]
 use sqlcx_core::config::load_config;
 use sqlcx_orm::{
-    PipelineMode, diff_schema_paths, inspect_project, lint_project, run_pipeline_with_mode,
-    stats_project,
+    PipelineMode, diff_schema_paths, format_sql_paths, inspect_project, lint_project,
+    run_pipeline_with_mode, stats_project,
 };
 
 #[derive(Parser)]
@@ -76,6 +76,17 @@ enum Commands {
         /// Exit non-zero if unused schema items or lint issues are present
         #[arg(long)]
         strict: bool,
+    },
+    /// Canonicalize and format SQL query files deterministically
+    Fmt {
+        /// Optional SQL file or directory paths to format (defaults to project query files)
+        paths: Vec<PathBuf>,
+        /// Check formatting without modifying files (exit non-zero if changes are needed)
+        #[arg(long)]
+        check: bool,
+        /// Output structured JSON format report to stdout
+        #[arg(long)]
+        json: bool,
     },
     /// Scaffold a new sqlcx project
     Init,
@@ -178,6 +189,22 @@ fn run(cli: Cli) -> sqlcx_core::error::Result<()> {
                     report.summary.lint_warning_count,
                     report.summary.unused_table_count,
                     report.summary.unused_column_count
+                )));
+            }
+            Ok(())
+        }
+        Commands::Fmt { paths, check, json } => {
+            let cwd = std::env::current_dir()?;
+            let report = format_sql_paths(&cwd, &paths, check)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.format_human());
+            }
+            if check && report.changed_files > 0 {
+                return Err(sqlcx_core::error::SqlcxError::ConfigInvalid(format!(
+                    "formatting check failed: {} file(s) need formatting",
+                    report.changed_files
                 )));
             }
             Ok(())

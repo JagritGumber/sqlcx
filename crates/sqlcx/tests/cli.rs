@@ -1784,3 +1784,96 @@ CREATE TABLE orphans (
     assert!(!strict_fail.status.success());
     assert!(String::from_utf8_lossy(&strict_fail.stderr).contains("stats strict check failed"));
 }
+
+#[test]
+fn cli_fmt_formats_and_check_enforces_ci_idempotence() {
+    let dir = tempfile::tempdir().unwrap();
+    let sql_dir = dir.path().join("sql");
+    std::fs::create_dir_all(sql_dir.join("queries")).unwrap();
+    std::fs::write(
+        dir.path().join("sqlcx.toml"),
+        "sql = './sql'\nparser = \"postgres\"\n\n[[targets]]\nlanguage = \"typescript\"\nout = './src/db'\nschema = \"typebox\"\ndriver = \"pg\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        sql_dir.join("schema.sql"),
+        "CREATE TABLE users (\n  id SERIAL PRIMARY KEY,\n  email TEXT NOT NULL\n);\n",
+    )
+    .unwrap();
+    let query_file = sql_dir.join("queries/users.sql");
+    let messy = "--   name:   FindUser   :ONE\n-- Leading note\nselect   id,email from   users where email = sqlc.narg( 'email' ) and id > $1\n";
+    std::fs::write(&query_file, messy).unwrap();
+
+    // 1. `--check` fails without modifying disk
+    let check_fail = sqlcx_bin()
+        .args(["fmt", "--check"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!check_fail.status.success());
+    let stdout = String::from_utf8_lossy(&check_fail.stdout);
+    assert!(
+        stdout.contains("would reformat sql/queries/users.sql"),
+        "{stdout}"
+    );
+    assert_eq!(std::fs::read_to_string(&query_file).unwrap(), messy);
+
+    // 2. `sqlcx fmt --json` formats in place
+    let fmt_run = sqlcx_bin()
+        .args(["fmt", "--json"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        fmt_run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&fmt_run.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&fmt_run.stdout).unwrap();
+    assert_eq!(report["checkedFiles"], 1);
+    assert_eq!(report["changedFiles"], 1);
+
+    let after = std::fs::read_to_string(&query_file).unwrap();
+    assert!(after.contains("-- name: FindUser :one\n"), "{after}");
+    assert!(after.contains("-- Leading note\n"), "{after}");
+    assert!(
+        after.contains(
+            "SELECT id, email\nFROM users\nWHERE email = sqlc.narg('email')\n  AND id > $1;\n"
+        ),
+        "{after}"
+    );
+
+    // 3. Second `--check` passes with exit 0 (strictly idempotent)
+    let check_ok = sqlcx_bin()
+        .args(["fmt", "--check", "--json"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        check_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&check_ok.stderr)
+    );
+    let ok_json: serde_json::Value = serde_json::from_slice(&check_ok.stdout).unwrap();
+    assert_eq!(ok_json["changedFiles"], 0);
+
+    // 4. Explicit file path argument works without reading config
+    let standalone = dir.path().join("adhoc.sql");
+    std::fs::write(&standalone, "-- name: Ping :one\nselect 1\n").unwrap();
+    let adhoc_check = sqlcx_bin()
+        .args(["fmt", "--check", "adhoc.sql"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!adhoc_check.status.success());
+    let adhoc_fmt = sqlcx_bin()
+        .args(["fmt", "adhoc.sql"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(adhoc_fmt.status.success());
+    assert_eq!(
+        std::fs::read_to_string(&standalone).unwrap(),
+        "-- name: Ping :one\nSELECT 1;\n"
+    );
+}

@@ -1,6 +1,7 @@
 use sqlcx_core::{
-    config::TargetConfig, generator::resolve_language, ir::SqlcxIR, linter::lint_sql,
-    parser::resolve_parser, schema_diff::diff_schema_sql,
+    config::TargetConfig, formatter::format_sql_file, generator::resolve_language,
+    graph::graph_sql, ir::SqlcxIR, linter::lint_sql, parser::resolve_parser,
+    schema_diff::diff_schema_sql,
 };
 
 const SCHEMA_SQL: &str = include_str!(concat!(
@@ -1796,5 +1797,425 @@ CREATE TABLE users (
     insta::assert_snapshot!(
         "destructive_safety_json",
         serde_json::to_string_pretty(&analysis).unwrap()
+    );
+}
+
+#[test]
+fn named_params_cross_target_golden_snapshots() {
+    let schema = r#"
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  bio TEXT,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE
+);
+"#;
+
+    let queries_sql = r#"
+-- name: SearchUsers :many
+SELECT id, email, name, bio
+FROM users
+WHERE (sqlc.narg('email_filter') IS NULL OR email = sqlc.narg('email_filter'))
+  AND is_active = @active
+  AND bio = sqlc.arg('required_bio')
+LIMIT sqlc.arg('page_limit') OFFSET @page_offset;
+
+-- name: PatchUserProfile :one
+UPDATE users
+SET name = COALESCE(sqlc.narg('name'), name),
+    bio = COALESCE(sqlc.narg('bio'), bio)
+WHERE id = @user_id
+RETURNING id, email, name, bio;
+"#;
+
+    let parser = resolve_parser("postgres").unwrap();
+    let (tables, enums) = parser.parse_schema(schema).unwrap();
+    let queries = parser
+        .parse_queries(queries_sql, &tables, &enums, "queries/named.sql")
+        .unwrap();
+    let ir = SqlcxIR {
+        tables,
+        queries,
+        enums,
+    };
+
+    for (lang, schema_gen, driver, expected_file, snap_name) in [
+        (
+            "typescript",
+            "typebox",
+            "pg",
+            "named.queries.ts",
+            "named_params_ts_pg",
+        ),
+        (
+            "python",
+            "pydantic",
+            "psycopg",
+            "named_queries.py",
+            "named_params_py_psycopg",
+        ),
+        (
+            "go",
+            "structs",
+            "pgx",
+            "named.queries.go",
+            "named_params_go_pgx",
+        ),
+        (
+            "rust",
+            "serde",
+            "sqlx",
+            "named_queries.rs",
+            "named_params_rust_sqlx",
+        ),
+        (
+            "rust",
+            "serde",
+            "tokio-postgres",
+            "named_queries.rs",
+            "named_params_rust_tokio_postgres",
+        ),
+    ] {
+        let plugin = resolve_language(lang, schema_gen, driver).unwrap();
+        let files = plugin
+            .generate(
+                &ir,
+                &TargetConfig {
+                    language: lang.to_string(),
+                    out: "./out".to_string(),
+                    schema: schema_gen.to_string(),
+                    driver: driver.to_string(),
+                    overrides: std::collections::HashMap::new(),
+                },
+            )
+            .unwrap();
+        let file = files
+            .iter()
+            .find(|f| f.path == expected_file)
+            .unwrap_or_else(|| panic!("missing {expected_file} for {lang}/{driver}"));
+        insta::assert_snapshot!(snap_name, &file.content);
+    }
+
+    // Verify MySQL and SQLite deduplicated repeated named params emit repeated bindings
+    let mysql_schema = "CREATE TABLE users (id INT AUTO_INCREMENT PRIMARY KEY, email VARCHAR(255) NOT NULL, is_active TINYINT(1) NOT NULL);";
+    let mysql_sql = "-- name: SearchUsers :many\nSELECT id, email FROM users WHERE (sqlc.narg('email') IS NULL OR email = sqlc.narg('email')) AND is_active = @active;";
+    let mysql_parser = resolve_parser("mysql").unwrap();
+    let (mt, me) = mysql_parser.parse_schema(mysql_schema).unwrap();
+    let mq = mysql_parser
+        .parse_queries(mysql_sql, &mt, &me, "queries/named.sql")
+        .unwrap();
+    assert_eq!(mq[0].param_occurrences, vec![1, 1, 2]);
+    let mysql_ir = SqlcxIR {
+        tables: mt,
+        queries: mq,
+        enums: me,
+    };
+    let mysql_go = resolve_language("go", "structs", "database-sql-mysql")
+        .unwrap()
+        .generate(
+            &mysql_ir,
+            &TargetConfig {
+                language: "go".to_string(),
+                out: "./out".to_string(),
+                schema: "structs".to_string(),
+                driver: "database-sql-mysql".to_string(),
+                overrides: std::collections::HashMap::new(),
+            },
+        )
+        .unwrap();
+    let mysql_go_q = &mysql_go
+        .iter()
+        .find(|f| f.path == "named.queries.go")
+        .unwrap()
+        .content;
+    assert!(
+        mysql_go_q.contains("email *string, active bool"),
+        "{mysql_go_q}"
+    );
+    assert!(
+        mysql_go_q.contains(", email, email, active)"),
+        "{mysql_go_q}"
+    );
+}
+
+#[test]
+fn views_and_materialized_views_cross_target_golden_snapshots() {
+    let schema = r#"
+CREATE TYPE account_tier AS ENUM ('free', 'pro', 'enterprise');
+
+CREATE TABLE orgs (
+  id SERIAL PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  tier account_tier NOT NULL
+);
+
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  org_id INTEGER NOT NULL REFERENCES orgs(id),
+  email TEXT NOT NULL UNIQUE,
+  bio TEXT
+);
+
+CREATE VIEW user_directory (user_id, email, org_id, org_slug, bio_text) AS
+SELECT
+  u.id,
+  u.email,
+  u.org_id,
+  o.slug,
+  COALESCE(u.bio, '')
+FROM users u
+LEFT JOIN orgs o ON o.id = u.org_id;
+
+CREATE MATERIALIZED VIEW org_member_stats AS
+SELECT
+  o.id,
+  o.slug,
+  o.tier,
+  COUNT(u.id) AS member_count
+FROM orgs o
+LEFT JOIN users u ON u.org_id = o.id
+GROUP BY o.id, o.slug, o.tier
+WITH NO DATA;
+"#;
+
+    let queries_sql = r#"
+-- name: GetDirectoryUser :one
+SELECT * FROM user_directory WHERE user_id = $1;
+
+-- name: ListOrgDirectoryWithStats :many
+SELECT d.user_id, d.email, d.bio_text, s.tier, s.member_count
+FROM user_directory d
+INNER JOIN org_member_stats s ON s.id = d.org_id
+WHERE s.member_count >= $1;
+"#;
+
+    let parser = resolve_parser("postgres").unwrap();
+    let (tables, enums) = parser.parse_schema(schema).unwrap();
+    let queries = parser
+        .parse_queries(queries_sql, &tables, &enums, "queries/views.sql")
+        .unwrap();
+    let ir = SqlcxIR {
+        tables,
+        queries,
+        enums,
+    };
+
+    for (lang, schema_gen, driver, expected_file, snap_name) in [
+        (
+            "typescript",
+            "typebox",
+            "pg",
+            "views.queries.ts",
+            "views_ts_pg",
+        ),
+        (
+            "python",
+            "pydantic",
+            "asyncpg",
+            "views_queries.py",
+            "views_py_asyncpg",
+        ),
+        (
+            "go",
+            "structs",
+            "database-sql",
+            "views.queries.go",
+            "views_go_database_sql",
+        ),
+        (
+            "rust",
+            "serde",
+            "sqlx",
+            "views_queries.rs",
+            "views_rust_sqlx",
+        ),
+    ] {
+        let plugin = resolve_language(lang, schema_gen, driver).unwrap();
+        let files = plugin
+            .generate(
+                &ir,
+                &TargetConfig {
+                    language: lang.to_string(),
+                    out: "./out".to_string(),
+                    schema: schema_gen.to_string(),
+                    driver: driver.to_string(),
+                    overrides: std::collections::HashMap::new(),
+                },
+            )
+            .unwrap();
+        let file = files
+            .iter()
+            .find(|f| f.path == expected_file)
+            .unwrap_or_else(|| panic!("missing {expected_file} for {lang}/{driver}"));
+        insta::assert_snapshot!(snap_name, &file.content);
+    }
+}
+
+#[test]
+fn typed_enums_cross_target_golden_snapshots() {
+    let schema = r#"
+CREATE TYPE "type" AS ENUM ('in-progress', 'in_progress', '1st', 'done');
+CREATE TYPE users AS ENUM ('starter', 'scale');
+
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  state "type" NOT NULL,
+  plan users NOT NULL,
+  -- @enum("owner", "read-only", "read_only")
+  role TEXT NOT NULL DEFAULT 'read-only'
+);
+"#;
+
+    let parser = resolve_parser("postgres").unwrap();
+    let (tables, enums) = parser.parse_schema(schema).unwrap();
+    let ir = SqlcxIR {
+        tables,
+        queries: vec![],
+        enums,
+    };
+
+    for (lang, schema_gen, driver, expected_file, snap_name) in [
+        (
+            "typescript",
+            "typebox",
+            "pg",
+            "schema.ts",
+            "typed_enums_ts_typebox",
+        ),
+        ("typescript", "zod", "pg", "schema.ts", "typed_enums_ts_zod"),
+        (
+            "python",
+            "pydantic",
+            "psycopg",
+            "models.py",
+            "typed_enums_py_pydantic",
+        ),
+        (
+            "go",
+            "structs",
+            "pgx",
+            "models.go",
+            "typed_enums_go_structs",
+        ),
+        (
+            "rust",
+            "serde",
+            "sqlx",
+            "models.rs",
+            "typed_enums_rust_serde",
+        ),
+    ] {
+        let plugin = resolve_language(lang, schema_gen, driver).unwrap();
+        let files = plugin
+            .generate(
+                &ir,
+                &TargetConfig {
+                    language: lang.to_string(),
+                    out: "./out".to_string(),
+                    schema: schema_gen.to_string(),
+                    driver: driver.to_string(),
+                    overrides: std::collections::HashMap::new(),
+                },
+            )
+            .unwrap();
+        let file = files
+            .iter()
+            .find(|f| f.path == expected_file)
+            .unwrap_or_else(|| panic!("missing {expected_file} for {lang}/{schema_gen}"));
+        insta::assert_snapshot!(snap_name, &file.content);
+    }
+}
+
+#[test]
+fn sql_formatter_golden_snapshot() {
+    let raw = r#"
+-- Application user queries
+
+--   name:   SearchActiveUsers   :MANY
+--   @param   $1   min_created_at
+-- Finds active users with optional email filter
+select u.id,u.email,o.slug as org_slug,count(p.id) as post_count
+from users u
+left outer join orgs o on o.id=u.org_id
+left join posts p on p.user_id = u.id
+where u.created_at between $1 and $2
+and (sqlc.narg( 'email' ) is null or u.email = sqlc.narg('email'))
+and u.id in (SQLC.SLICE('ids'))
+group by u.id,u.email,o.slug
+order by u.id desc
+limit sqlc.arg('limit')
+
+
+-- name:  UpsertUser   :ONE
+insert into users (name,email,bio) values (@name,@email,sqlc.narg('bio'))
+on conflict (email) do update set name=excluded.name, bio=coalesce(sqlc.narg('bio'),users.bio)
+returning id, name, email
+"#;
+
+    let formatted = format_sql_file(raw);
+    assert_eq!(format_sql_file(&formatted), formatted);
+    insta::assert_snapshot!("sql_formatter_canonical", formatted);
+}
+
+#[test]
+fn lineage_graph_golden_snapshots() {
+    let schema = r#"
+CREATE TABLE orgs (
+  id SERIAL PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  org_id INTEGER NOT NULL REFERENCES orgs(id),
+  email TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE posts (
+  id SERIAL PRIMARY KEY,
+  author_id INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  CONSTRAINT fk_posts_author FOREIGN KEY (author_id) REFERENCES users(id)
+);
+
+CREATE VIEW user_posts AS
+SELECT u.id AS user_id, u.email, p.id AS post_id, p.title
+FROM users u
+INNER JOIN posts p ON p.author_id = u.id;
+
+CREATE MATERIALIZED VIEW org_stats AS
+SELECT o.id, o.slug, COUNT(u.id) AS user_count
+FROM orgs o
+LEFT JOIN users u ON u.org_id = o.id
+GROUP BY o.id, o.slug
+WITH NO DATA;
+"#;
+
+    let queries = r#"
+-- name: ListUserPosts :many
+SELECT user_id, email, title FROM user_posts WHERE user_id = $1;
+
+-- name: GetOrgStats :one
+SELECT id, slug, user_count FROM org_stats WHERE id = $1;
+
+-- name: CreatePost :one
+INSERT INTO posts (author_id, title) VALUES ($1, $2) RETURNING id, title;
+
+-- name: PurgeAuthorPosts :exec
+DELETE FROM posts WHERE author_id = $1;
+"#;
+
+    let graph = graph_sql(
+        "postgres",
+        schema,
+        &[("queries/blog.sql".to_string(), queries.to_string())],
+    )
+    .unwrap();
+    insta::assert_snapshot!("lineage_graph_human", graph.format_human());
+    insta::assert_snapshot!("lineage_graph_mermaid", graph.format_mermaid());
+    insta::assert_snapshot!(
+        "lineage_graph_json",
+        serde_json::to_string_pretty(&graph).unwrap()
     );
 }

@@ -1994,3 +1994,165 @@ INSERT INTO users (org_id, email) VALUES ($1, $2) RETURNING id, email;
         "{mermaid}"
     );
 }
+
+#[test]
+fn cli_wave6_end_to_end_named_params_views_enums_fmt_and_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let sql_dir = dir.path().join("sql");
+    std::fs::create_dir_all(sql_dir.join("queries")).unwrap();
+    std::fs::write(
+        dir.path().join("sqlcx.toml"),
+        r#"sql = './sql'
+parser = "postgres"
+
+[[targets]]
+language = "typescript"
+out = './gen/ts'
+schema = "typebox"
+driver = "pg"
+
+[[targets]]
+language = "rust"
+out = './gen/rs'
+schema = "serde"
+driver = "sqlx"
+
+[[targets]]
+language = "python"
+out = './gen/py'
+schema = "pydantic"
+driver = "psycopg"
+
+[[targets]]
+language = "go"
+out = './gen/go'
+schema = "structs"
+driver = "pgx"
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        sql_dir.join("schema.sql"),
+        r#"
+CREATE TYPE member_tier AS ENUM ('free', 'pro', 'enterprise');
+
+CREATE TABLE orgs (
+  id SERIAL PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  tier member_tier NOT NULL DEFAULT 'free'
+);
+
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  org_id INTEGER NOT NULL REFERENCES orgs(id),
+  email TEXT NOT NULL UNIQUE,
+  -- @enum("admin", "member")
+  role TEXT NOT NULL DEFAULT 'member'
+);
+
+CREATE VIEW org_members AS
+SELECT u.id AS user_id, u.email, u.role, o.slug AS org_slug, o.tier AS org_tier
+FROM users u
+INNER JOIN orgs o ON o.id = u.org_id;
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        sql_dir.join("queries/members.sql"),
+        "--   name:   FindOrgMembers   :MANY\nselect user_id,email,role,org_slug,org_tier from org_members where (sqlc.narg( 'email' ) is null or email = sqlc.narg('email')) and org_slug = @org_slug\n",
+    )
+    .unwrap();
+
+    // 1. fmt --check detects unformatted file, fmt fixes it, second --check passes
+    assert!(
+        !sqlcx_bin()
+            .args(["fmt", "--check"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        sqlcx_bin()
+            .arg("fmt")
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        sqlcx_bin()
+            .args(["fmt", "--check"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // 2. graph --json and --mermaid trace FK, view dependencies, and query read lineage
+    let graph_json_out = sqlcx_bin()
+        .args(["graph", "--json"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(graph_json_out.status.success());
+    let g: serde_json::Value = serde_json::from_slice(&graph_json_out.stdout).unwrap();
+    assert_eq!(g["summary"]["tableCount"], 2);
+    assert_eq!(g["summary"]["viewCount"], 1);
+    assert_eq!(g["summary"]["foreignKeyEdgeCount"], 1);
+    assert_eq!(g["summary"]["viewDependencyEdgeCount"], 2);
+    assert_eq!(g["summary"]["queryReadEdgeCount"], 1);
+
+    let graph_mmd_out = sqlcx_bin()
+        .args(["graph", "--mermaid"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(graph_mmd_out.status.success());
+    let mmd = String::from_utf8_lossy(&graph_mmd_out.stdout);
+    assert!(
+        mmd.contains("query_FindOrgMembers -->|\"reads\"| view_org_members"),
+        "{mmd}"
+    );
+
+    // 3. generate emits clean typed code across TS, Rust, Python, and Go
+    let gen_out = sqlcx_bin()
+        .arg("generate")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        gen_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+
+    let ts_q = std::fs::read_to_string(dir.path().join("gen/ts/members.queries.ts")).unwrap();
+    assert!(ts_q.contains("email: string | null;"), "{ts_q}");
+    assert!(ts_q.contains("org_slug: string;"), "{ts_q}");
+
+    let rs_models = std::fs::read_to_string(dir.path().join("gen/rs/models.rs")).unwrap();
+    assert!(rs_models.contains("pub enum MemberTier"), "{rs_models}");
+    assert!(rs_models.contains("pub enum UsersRole"), "{rs_models}");
+
+    let rs_q = std::fs::read_to_string(dir.path().join("gen/rs/members_queries.rs")).unwrap();
+    assert!(
+        rs_q.contains("email: Option<&str>, org_slug: &str"),
+        "{rs_q}"
+    );
+
+    let py_q = std::fs::read_to_string(dir.path().join("gen/py/members_queries.py")).unwrap();
+    assert!(py_q.contains("email: str | None"), "{py_q}");
+
+    let go_models = std::fs::read_to_string(dir.path().join("gen/go/models.go")).unwrap();
+    assert!(go_models.contains("type MemberTier string"), "{go_models}");
+    assert!(go_models.contains("type UsersRole string"), "{go_models}");
+
+    let go_q = std::fs::read_to_string(dir.path().join("gen/go/members.queries.go")).unwrap();
+    assert!(go_q.contains("email *string, org_slug string"), "{go_q}");
+}

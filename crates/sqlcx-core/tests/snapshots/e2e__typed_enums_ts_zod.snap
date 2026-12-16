@@ -1,0 +1,33 @@
+---
+source: crates/sqlcx-core/tests/e2e.rs
+expression: "&file.content"
+---
+import { z } from "zod";
+
+type Prettify<T> = { [K in keyof T]: T[K] } & {};
+
+export const Type = z.enum(["in-progress", "in_progress", "1st", "done"]);
+
+export const Users = z.enum(["starter", "scale"]);
+
+export const SelectUsers = z.object({
+  "id": z.number(),
+  "state": Type,
+  "plan": Users,
+  "role": z.enum(["owner", "read-only", "read_only"])
+});
+
+export const InsertUsers = z.object({
+  "id": z.number().optional(),
+  "state": Type,
+  "plan": Users,
+  "role": z.enum(["owner", "read-only", "read_only"]).optional()
+});
+
+export type SelectUsers = Prettify<z.infer<typeof SelectUsers>>;
+
+export type InsertUsers = Prettify<z.infer<typeof InsertUsers>>;
+
+export type Type = Prettify<z.infer<typeof Type>>;
+
+export type Users = Prettify<z.infer<typeof Users>>;

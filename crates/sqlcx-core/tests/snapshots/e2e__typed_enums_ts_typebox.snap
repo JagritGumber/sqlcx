@@ -1,0 +1,35 @@
+---
+source: crates/sqlcx-core/tests/e2e.rs
+expression: "&file.content"
+---
+import { Type, type Static } from "@sinclair/typebox";
+
+// Requires @sinclair/typebox >= 0.31.0 (for Type.Date and Type.Uint8Array)
+
+type Prettify<T> = { [K in keyof T]: T[K] } & {};
+
+export const TypeEnum = Type.Union([Type.Literal("in-progress"), Type.Literal("in_progress"), Type.Literal("1st"), Type.Literal("done")]);
+
+export const Users = Type.Union([Type.Literal("starter"), Type.Literal("scale")]);
+
+export const SelectUsers = Type.Object({
+  "id": Type.Number(),
+  "state": TypeEnum,
+  "plan": Users,
+  "role": Type.Union([Type.Literal("owner"), Type.Literal("read-only"), Type.Literal("read_only")])
+});
+
+export const InsertUsers = Type.Object({
+  "id": Type.Optional(Type.Number()),
+  "state": TypeEnum,
+  "plan": Users,
+  "role": Type.Optional(Type.Union([Type.Literal("owner"), Type.Literal("read-only"), Type.Literal("read_only")]))
+});
+
+export type SelectUsers = Prettify<Static<typeof SelectUsers>>;
+
+export type InsertUsers = Prettify<Static<typeof InsertUsers>>;
+
+export type TypeEnum = Prettify<Static<typeof TypeEnum>>;
+
+export type Users = Prettify<Static<typeof Users>>;

@@ -1,0 +1,23 @@
+---
+source: crates/sqlcx-core/tests/e2e.rs
+expression: graph.format_human()
+---
+Parser: postgres
+Nodes: 3 table(s), 1 view(s), 1 materialized view(s), 4 query(s)
+Edges: 2 foreign key(s), 4 view dependency(s), 2 query read(s), 2 query write(s)
+
+Foreign Keys:
+  - table:posts -> table:users (author_id -> id)
+  - table:users -> table:orgs (org_id -> id)
+
+View Dependencies:
+  - materialized_view:org_stats -> table:orgs
+  - materialized_view:org_stats -> table:users
+  - view:user_posts -> table:posts
+  - view:user_posts -> table:users
+
+Query Lineage:
+  - query:CreatePost writes (insert) table:posts
+  - query:GetOrgStats reads materialized_view:org_stats
+  - query:ListUserPosts reads view:user_posts
+  - query:PurgeAuthorPosts writes (delete) table:posts

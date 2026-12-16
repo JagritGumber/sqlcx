@@ -1,0 +1,133 @@
+---
+source: crates/sqlcx-core/tests/e2e.rs
+expression: "serde_json::to_string_pretty(&graph).unwrap()"
+---
+{
+  "parser": "postgres",
+  "summary": {
+    "tableCount": 3,
+    "viewCount": 1,
+    "materializedViewCount": 1,
+    "queryCount": 4,
+    "foreignKeyEdgeCount": 2,
+    "viewDependencyEdgeCount": 4,
+    "queryReadEdgeCount": 2,
+    "queryWriteEdgeCount": 2
+  },
+  "nodes": [
+    {
+      "id": "table:orgs",
+      "kind": "table",
+      "name": "orgs",
+      "columnCount": 2
+    },
+    {
+      "id": "table:posts",
+      "kind": "table",
+      "name": "posts",
+      "columnCount": 3
+    },
+    {
+      "id": "table:users",
+      "kind": "table",
+      "name": "users",
+      "columnCount": 3
+    },
+    {
+      "id": "view:user_posts",
+      "kind": "view",
+      "name": "user_posts",
+      "columnCount": 4
+    },
+    {
+      "id": "materialized_view:org_stats",
+      "kind": "materialized_view",
+      "name": "org_stats",
+      "columnCount": 3
+    },
+    {
+      "id": "query:CreatePost",
+      "kind": "query",
+      "name": "CreatePost",
+      "sourceFile": "queries/blog.sql",
+      "command": "one"
+    },
+    {
+      "id": "query:GetOrgStats",
+      "kind": "query",
+      "name": "GetOrgStats",
+      "sourceFile": "queries/blog.sql",
+      "command": "one"
+    },
+    {
+      "id": "query:ListUserPosts",
+      "kind": "query",
+      "name": "ListUserPosts",
+      "sourceFile": "queries/blog.sql",
+      "command": "many"
+    },
+    {
+      "id": "query:PurgeAuthorPosts",
+      "kind": "query",
+      "name": "PurgeAuthorPosts",
+      "sourceFile": "queries/blog.sql",
+      "command": "exec"
+    }
+  ],
+  "edges": [
+    {
+      "from": "materialized_view:org_stats",
+      "to": "table:orgs",
+      "kind": "view_depends_on"
+    },
+    {
+      "from": "materialized_view:org_stats",
+      "to": "table:users",
+      "kind": "view_depends_on"
+    },
+    {
+      "from": "query:CreatePost",
+      "to": "table:posts",
+      "kind": "query_writes",
+      "detail": "insert"
+    },
+    {
+      "from": "query:GetOrgStats",
+      "to": "materialized_view:org_stats",
+      "kind": "query_reads"
+    },
+    {
+      "from": "query:ListUserPosts",
+      "to": "view:user_posts",
+      "kind": "query_reads"
+    },
+    {
+      "from": "query:PurgeAuthorPosts",
+      "to": "table:posts",
+      "kind": "query_writes",
+      "detail": "delete"
+    },
+    {
+      "from": "table:posts",
+      "to": "table:users",
+      "kind": "foreign_key",
+      "detail": "author_id -> id"
+    },
+    {
+      "from": "table:users",
+      "to": "table:orgs",
+      "kind": "foreign_key",
+      "detail": "org_id -> id"
+    },
+    {
+      "from": "view:user_posts",
+      "to": "table:posts",
+      "kind": "view_depends_on"
+    },
+    {
+      "from": "view:user_posts",
+      "to": "table:users",
+      "kind": "view_depends_on"
+    }
+  ]
+}

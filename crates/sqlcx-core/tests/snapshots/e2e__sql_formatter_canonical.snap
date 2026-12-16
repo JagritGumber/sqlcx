@@ -1,0 +1,26 @@
+---
+source: crates/sqlcx-core/tests/e2e.rs
+expression: formatted
+---
+-- Application user queries
+
+-- name: SearchActiveUsers :many
+-- @param $1 min_created_at
+-- Finds active users with optional email filter
+SELECT u.id, u.email, o.slug AS org_slug, COUNT(p.id) AS post_count
+FROM users u
+LEFT OUTER JOIN orgs o ON o.id = u.org_id
+LEFT JOIN posts p ON p.user_id = u.id
+WHERE u.created_at BETWEEN $1 AND $2
+  AND (sqlc.narg('email') IS NULL OR u.email = sqlc.narg('email'))
+  AND u.id IN (sqlc.slice('ids'))
+GROUP BY u.id, u.email, o.slug
+ORDER BY u.id DESC
+LIMIT sqlc.arg('limit');
+
+-- name: UpsertUser :one
+INSERT INTO users (name, email, bio)
+VALUES (@name, @email, sqlc.narg('bio'))
+ON CONFLICT (email)
+DO UPDATE SET name = EXCLUDED.name, bio = COALESCE(sqlc.narg('bio'), users.bio)
+RETURNING id, name, email;

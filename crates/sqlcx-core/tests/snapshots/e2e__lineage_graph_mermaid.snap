@@ -1,0 +1,24 @@
+---
+source: crates/sqlcx-core/tests/e2e.rs
+expression: graph.format_mermaid()
+---
+flowchart LR
+  table_orgs["table: orgs"]
+  table_posts["table: posts"]
+  table_users["table: users"]
+  view_user_posts(["view: user_posts"])
+  materialized_view_org_stats[["mview: org_stats"]]
+  query_CreatePost{{"query: CreatePost (:one)"}}
+  query_GetOrgStats{{"query: GetOrgStats (:one)"}}
+  query_ListUserPosts{{"query: ListUserPosts (:many)"}}
+  query_PurgeAuthorPosts{{"query: PurgeAuthorPosts (:exec)"}}
+  materialized_view_org_stats -.->|"depends_on"| table_orgs
+  materialized_view_org_stats -.->|"depends_on"| table_users
+  query_CreatePost ==>|"writes (insert)"| table_posts
+  query_GetOrgStats -->|"reads"| materialized_view_org_stats
+  query_ListUserPosts -->|"reads"| view_user_posts
+  query_PurgeAuthorPosts ==>|"writes (delete)"| table_posts
+  table_posts -->|"fk: author_id -> id"| table_users
+  table_users -->|"fk: org_id -> id"| table_orgs
+  view_user_posts -.->|"depends_on"| table_posts
+  view_user_posts -.->|"depends_on"| table_users

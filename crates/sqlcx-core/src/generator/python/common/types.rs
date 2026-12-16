@@ -95,11 +95,12 @@ pub fn generate_params_class<M: PyTypeMap + ?Sized>(map: &M, query: &QueryDef) -
         .params
         .iter()
         .map(|p| {
-            format!(
-                "    {}: {}",
-                escape_python_ident(&p.name),
-                py_type(map, &p.sql_type)
-            )
+            let ty = py_type(map, &p.sql_type);
+            if p.nullable {
+                format!("    {}: {} | None", escape_python_ident(&p.name), ty)
+            } else {
+                format!("    {}: {}", escape_python_ident(&p.name), ty)
+            }
         })
         .collect();
     format!("@dataclass\nclass {}:\n{}", class_name, fields.join("\n"))

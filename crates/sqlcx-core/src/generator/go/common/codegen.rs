@@ -6,7 +6,7 @@
 
 use crate::generator::go::structs::{go_base_type_with_overrides, go_column_type_with_overrides};
 use crate::generator::keywords::{escape_go_exported_ident, escape_go_param_ident};
-use crate::generator::placeholders::{SqlToken, tokenize_sql_params};
+use crate::generator::placeholders::{SqlToken, tokenize_query_params};
 use crate::ir::{ColumnDef, Overrides, QueryDef};
 use crate::utils::pascal_case;
 
@@ -69,7 +69,7 @@ pub fn generate_batch_params_struct(query: &QueryDef, overrides: &Overrides) -> 
                 alias: None,
                 source_table: None,
                 sql_type: p.sql_type.clone(),
-                nullable: false,
+                nullable: p.nullable,
                 has_default: false,
             };
             let field_type = param_go_type(&col, overrides);
@@ -145,7 +145,7 @@ pub fn func_params_with_overrides(query: &QueryDef, overrides: &Overrides) -> St
                 alias: None,
                 source_table: None,
                 sql_type: p.sql_type.clone(),
-                nullable: false,
+                nullable: p.nullable,
                 has_default: false,
             };
             format!(
@@ -183,7 +183,7 @@ pub fn escape_sql(s: &str) -> String {
 /// Build Go dynamic SQL + args preamble for queries containing `sqlc.slice(...)`.
 /// Uses `queryBuf` (`strings.Builder`) and `queryArgs` (`[]any` / `[]interface{}`).
 pub fn build_go_slice_preamble(query: &QueryDef, numbered_dollar: bool, any_type: &str) -> String {
-    let tokens = tokenize_sql_params(&query.sql, &query.params);
+    let tokens = tokenize_query_params(query);
     let mut lines = vec![
         "\tvar queryBuf strings.Builder".to_string(),
         format!("\tqueryArgs := make([]{any_type}, 0)"),

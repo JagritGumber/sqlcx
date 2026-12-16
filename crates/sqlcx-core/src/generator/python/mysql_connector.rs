@@ -4,7 +4,10 @@
 
 use crate::error::Result;
 use crate::generator::keywords::escape_python_ident;
-use crate::generator::placeholders::{PositionalPlaceholderStyle, rewrite_positional_placeholders};
+use crate::generator::placeholders::{
+    PositionalPlaceholderStyle, rewrite_positional_placeholders,
+    rewrite_query_positional_placeholders,
+};
 use crate::generator::python::common::{
     PyBodyCtx, PyDriverShape, PySliceStyle, PyTypeMap, generate_driver_files,
 };
@@ -39,7 +42,8 @@ impl PyDriverShape for MysqlConnectorGenerator {
         if query.params.is_empty() {
             return "()".to_string();
         }
-        let indices = rewrite_mysql(&query.sql).1;
+        let indices =
+            rewrite_query_positional_placeholders(query, PositionalPlaceholderStyle::PercentS).1;
         let args: Vec<String> = indices
             .iter()
             .map(|idx| {

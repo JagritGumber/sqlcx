@@ -132,7 +132,12 @@ fn generate_query_function(
         )
     } else {
         // SQL constant: placeholder style depends on backend.
-        let (rewritten_sql, occurrence_indices) = backend.rewrite_placeholders(&query.sql);
+        let (rewritten_sql, mut occurrence_indices) = backend.rewrite_placeholders(&query.sql);
+        if !query.param_occurrences.is_empty()
+            && query.param_occurrences.len() == occurrence_indices.len()
+        {
+            occurrence_indices = query.param_occurrences.clone();
+        }
         parts.push(format!(
             "const {} = \"{}\"",
             const_name,
@@ -489,7 +494,9 @@ mod tests {
                     json_shape: None,
                 },
                 is_slice: false,
+                nullable: false,
             }],
+            param_occurrences: vec![],
             returns: vec![],
             source_file: "q.sql".to_string(),
         };
@@ -524,14 +531,17 @@ mod tests {
                     name: "a".to_string(),
                     sql_type: int_type.clone(),
                     is_slice: false,
+                    nullable: false,
                 },
                 ParamDef {
                     index: 2,
                     name: "b".to_string(),
                     sql_type: int_type,
                     is_slice: false,
+                    nullable: false,
                 },
             ],
+            param_occurrences: vec![],
             returns: vec![],
             source_file: "q.sql".to_string(),
         };
@@ -548,6 +558,7 @@ mod tests {
             command: QueryCommand::ExecResult,
             sql: "DELETE FROM users WHERE id = $1".to_string(),
             params: vec![],
+            param_occurrences: vec![],
             returns: vec![],
             source_file: "delete.sql".to_string(),
         };

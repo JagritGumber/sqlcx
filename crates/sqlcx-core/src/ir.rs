@@ -101,6 +101,8 @@ pub struct ParamDef {
     pub sql_type: SqlType,
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_slice: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub nullable: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -110,6 +112,8 @@ pub struct QueryDef {
     pub command: QueryCommand,
     pub sql: String,
     pub params: Vec<ParamDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_occurrences: Vec<u32>,
     pub returns: Vec<ColumnDef>,
     pub source_file: String,
 }

@@ -6,7 +6,7 @@
 //! - Single-line SQL comments (`-- ...`)
 //! - Block SQL comments (`/* ... */`)
 
-use crate::ir::ParamDef;
+use crate::ir::{ParamDef, QueryDef};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PositionalPlaceholderStyle {
@@ -267,9 +267,23 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// Rewrite placeholders for a [`QueryDef`] using `query.param_occurrences` when present
+/// (for deduplicated named parameters in `?` / `%s` dialects).
+pub fn rewrite_query_positional_placeholders(
+    query: &QueryDef,
+    style: PositionalPlaceholderStyle,
+) -> (String, Vec<u32>) {
+    let (rewritten, raw_indices) = rewrite_positional_placeholders(&query.sql, style);
+    if !query.param_occurrences.is_empty() && query.param_occurrences.len() == raw_indices.len() {
+        (rewritten, query.param_occurrences.clone())
+    } else {
+        (rewritten, raw_indices)
+    }
+}
+
 /// Try matching `sqlc.slice('name')`, `sqlc.slice("name")`, or `sqlc.slice(name)`
 /// at byte offset `pos` in `sql`. Returns `(end_offset, name)` on match.
-fn match_sqlc_slice_at(sql: &str, pos: usize) -> Option<(usize, String)> {
+pub(crate) fn match_sqlc_slice_at(sql: &str, pos: usize) -> Option<(usize, String)> {
     let bytes = sql.as_bytes();
     if pos > 0 && is_ident_byte(bytes[pos - 1]) {
         return None;
@@ -434,11 +448,26 @@ pub fn query_has_slice_params(params: &[ParamDef]) -> bool {
 /// and `sqlc.slice(...)` expansions while respecting strings, quoted identifiers,
 /// and SQL comments.
 pub fn tokenize_sql_params(sql: &str, params: &[ParamDef]) -> Vec<SqlToken> {
+    tokenize_sql_params_with_occurrences(sql, params, &[])
+}
+
+/// Tokenize a [`QueryDef`] into literal segments, scalar placeholders, and slices,
+/// honoring `query.param_occurrences` for deduplicated named parameters.
+pub fn tokenize_query_params(query: &QueryDef) -> Vec<SqlToken> {
+    tokenize_sql_params_with_occurrences(&query.sql, &query.params, &query.param_occurrences)
+}
+
+fn tokenize_sql_params_with_occurrences(
+    sql: &str,
+    params: &[ParamDef],
+    param_occurrences: &[u32],
+) -> Vec<SqlToken> {
     let mut tokens: Vec<SqlToken> = Vec::new();
     let mut literal = String::new();
     let bytes = sql.as_bytes();
     let mut i = 0usize;
     let mut positional_idx = 0u32;
+    let mut qmark_cursor = 0usize;
     let mut in_single_quote = false;
     let mut in_double_quote = false;
     let mut in_line_comment = false;
@@ -554,7 +583,13 @@ pub fn tokenize_sql_params(sql: &str, params: &[ParamDef]) -> Vec<SqlToken> {
         if ch == '?' {
             flush_literal(&mut literal, &mut tokens);
             positional_idx += 1;
-            tokens.push(SqlToken::ScalarParam(positional_idx));
+            let idx = if let Some(&mapped) = param_occurrences.get(qmark_cursor) {
+                mapped
+            } else {
+                positional_idx
+            };
+            qmark_cursor += 1;
+            tokens.push(SqlToken::ScalarParam(idx));
             i += 1;
             continue;
         }

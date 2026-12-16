@@ -1,7 +1,7 @@
 // SQL->Rust type mapping shared across Rust schema and driver generators.
 
 use crate::generator::find_type_override;
-use crate::ir::{ColumnDef, Overrides, SqlType, SqlTypeCategory};
+use crate::ir::{ColumnDef, Overrides, ParamDef, SqlType, SqlTypeCategory};
 
 /// Map a SQL type to its Rust type for query row and model structs.
 pub fn rust_type(sql_type: &SqlType) -> String {
@@ -96,5 +96,27 @@ pub fn param_type_with_overrides(sql_type: &SqlType, overrides: &Overrides) -> S
         "String" => "&str".to_string(),
         "Vec<u8>" => "&[u8]".to_string(),
         _ => base,
+    }
+}
+
+/// Map a [`ParamDef`] to its Rust function parameter type, wrapping in `Option<...>`
+/// when `param.nullable` is true (e.g. `sqlc.narg`).
+pub fn param_type_for_def(param: &ParamDef, overrides: &Overrides) -> String {
+    let base = param_type_with_overrides(&param.sql_type, overrides);
+    if param.nullable && !base.starts_with("Option<") {
+        format!("Option<{base}>")
+    } else {
+        base
+    }
+}
+
+/// Map a [`ParamDef`] to an owned Rust struct field type (used by `:batchexec` params structs),
+/// wrapping in `Option<...>` when `param.nullable` is true.
+pub fn owned_param_type_for_def(param: &ParamDef, overrides: &Overrides) -> String {
+    let base = rust_type_with_overrides(&param.sql_type, overrides);
+    if param.nullable && !base.starts_with("Option<") {
+        format!("Option<{base}>")
+    } else {
+        base
     }
 }

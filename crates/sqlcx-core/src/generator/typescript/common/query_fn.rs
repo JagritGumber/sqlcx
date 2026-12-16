@@ -10,7 +10,7 @@ use std::path::Path;
 use crate::error::Result;
 use crate::generator::GeneratedFile;
 use crate::generator::keywords::{escape_ts_ident, ts_prop_access};
-use crate::generator::placeholders::{SqlToken, query_has_slice_params, tokenize_sql_params};
+use crate::generator::placeholders::{SqlToken, query_has_slice_params, tokenize_query_params};
 use crate::generator::typescript::common::{
     TsTypeMap, generate_params_type, generate_row_type, json_stringify,
 };
@@ -51,7 +51,7 @@ pub trait TsDriverShape: TsTypeMap {
 }
 
 fn build_ts_slice_preamble(query: &QueryDef, style: TsPlaceholderStyle) -> String {
-    let tokens = tokenize_sql_params(&query.sql, &query.params);
+    let tokens = tokenize_query_params(query);
     let mut lines = vec![
         "  const values: unknown[] = [];".to_string(),
         "  const sqlParts: string[] = [];".to_string(),
@@ -140,7 +140,10 @@ pub fn generate_query_function<D: TsDriverShape + ?Sized>(driver: &D, query: &Qu
         let (rt, exec_body) = driver.render_body(&ctx);
         (None, rt, format!("{preamble}\n{exec_body}"))
     } else {
-        let (rewritten_sql, indices) = driver.rewrite_placeholders(&query.sql);
+        let (rewritten_sql, mut indices) = driver.rewrite_placeholders(&query.sql);
+        if !query.param_occurrences.is_empty() && query.param_occurrences.len() == indices.len() {
+            indices = query.param_occurrences.clone();
+        }
         let sql_const = format!(
             "export const {sql_const_name} = {};",
             json_stringify(&rewritten_sql)

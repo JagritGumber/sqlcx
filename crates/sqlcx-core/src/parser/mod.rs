@@ -5,6 +5,7 @@ pub mod diagnostics;
 pub mod expr;
 pub mod joins;
 pub mod mysql;
+pub mod named_params;
 pub mod postgres;
 pub mod sqlite;
 pub mod upsert;
@@ -83,6 +84,16 @@ static SHARED_QMARK_WHERE_PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
         r#"(?i)(?:(\w+)\s*\(\s*(?:[`"\[]?(\w+)[`"\]]?\.)?[`"\[]?(\w+)[`"\]]?\s*\)|(?:[`"\[]?(\w+)[`"\]]?\.)?[`"\[]?(\w+)[`"\]]?)\s*(?:=|!=|<>|<=?|>=?|(?:NOT\s+)?(?:I?LIKE|IN|IS))\s*\?"#,
     )
     .unwrap()
+});
+
+static SHARED_QMARK_LIMIT_OFFSET_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:LIMIT|OFFSET)\s+\?").unwrap());
+
+static UPDATE_SET_HEAD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)^\s*UPDATE\s+[\s\S]+?\bSET\b").unwrap());
+
+static UPDATE_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^\s*([`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?)\s*=\s*([\s\S]+)$"#).unwrap()
 });
 
 // ── Shared utilities ─────────────────────────────────────────────────────────
@@ -480,6 +491,7 @@ pub(crate) struct InferredParamCol {
     pub unwrap_array_element: bool,
     pub is_slice: bool,
     pub explicit_name: Option<String>,
+    pub nullable: bool,
 }
 
 impl InferredParamCol {
@@ -492,6 +504,7 @@ impl InferredParamCol {
             unwrap_array_element: false,
             is_slice: false,
             explicit_name: None,
+            nullable: false,
         }
     }
 
@@ -504,6 +517,7 @@ impl InferredParamCol {
             unwrap_array_element: false,
             is_slice: false,
             explicit_name: None,
+            nullable: false,
         }
     }
 
@@ -516,6 +530,7 @@ impl InferredParamCol {
             unwrap_array_element: true,
             is_slice: false,
             explicit_name: None,
+            nullable: false,
         }
     }
 
@@ -528,7 +543,133 @@ impl InferredParamCol {
             unwrap_array_element: false,
             is_slice: true,
             explicit_name: Some(slice_name),
+            nullable: false,
         }
+    }
+
+    pub(crate) fn new_typed(column: String, sql_type: SqlType) -> Self {
+        Self {
+            qualifier: None,
+            column,
+            resolved_type: Some(sql_type),
+            wrap_as_array: false,
+            unwrap_array_element: false,
+            is_slice: false,
+            explicit_name: None,
+            nullable: false,
+        }
+    }
+}
+
+pub(crate) fn make_bigint_type() -> SqlType {
+    SqlType {
+        raw: "bigint".to_string(),
+        normalized: "bigint".to_string(),
+        category: SqlTypeCategory::Number,
+        element_type: None,
+        enum_name: None,
+        enum_values: None,
+        json_shape: None,
+    }
+}
+
+/// Extract `(column_name, expr_byte_offset, expr_text)` assignments from an `UPDATE ... SET ...`
+/// clause in a string-masked SQL statement.
+pub(crate) fn extract_update_set_assignments(masked_sql: &str) -> Vec<(String, usize, String)> {
+    let Some(m) = UPDATE_SET_HEAD_RE.find(masked_sql) else {
+        return Vec::new();
+    };
+    let set_start = m.end();
+    let tail = &masked_sql[set_start..];
+    let bytes = tail.as_bytes();
+    let mut depth = 0i32;
+    let mut set_end = bytes.len();
+
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let kw_at = |pos: usize, kw: &[u8]| -> bool {
+        if pos + kw.len() > bytes.len() {
+            return false;
+        }
+        if pos > 0 && is_word(bytes[pos - 1]) {
+            return false;
+        }
+        if pos + kw.len() < bytes.len() && is_word(bytes[pos + kw.len()]) {
+            return false;
+        }
+        bytes[pos..pos + kw.len()].eq_ignore_ascii_case(kw)
+    };
+
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            b';' if depth == 0 => {
+                set_end = i;
+                break;
+            }
+            _ if depth == 0
+                && (kw_at(i, b"WHERE") || kw_at(i, b"FROM") || kw_at(i, b"RETURNING")) =>
+            {
+                set_end = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let body = &tail[..set_end];
+    let mut result = Vec::new();
+    let mut part_start = 0usize;
+    depth = 0;
+
+    let push_part = |part: &str, abs_start: usize, out: &mut Vec<(String, usize, String)>| {
+        if let Some(cap) = UPDATE_ASSIGN_RE.captures(part) {
+            let col = strip_ident_quotes(&cap[1]).to_lowercase();
+            let expr_match = cap.get(2).unwrap();
+            let expr_text = expr_match.as_str().trim().to_string();
+            let lead = expr_match.as_str().len() - expr_match.as_str().trim_start().len();
+            out.push((col, abs_start + expr_match.start() + lead, expr_text));
+        }
+    };
+
+    for (idx, ch) in body.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = (depth - 1).max(0),
+            ',' if depth == 0 => {
+                push_part(&body[part_start..idx], set_start + part_start, &mut result);
+                part_start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    push_part(&body[part_start..], set_start + part_start, &mut result);
+
+    result
+}
+
+/// Apply named-parameter metadata (`sqlc.arg`, `sqlc.narg`, `@name`) onto inferred params.
+pub(crate) fn apply_named_param_meta(
+    inferred: &mut HashMap<u32, InferredParamCol>,
+    named_meta: &HashMap<u32, crate::parser::named_params::NamedParamMeta>,
+) {
+    for (&idx, meta) in named_meta {
+        inferred
+            .entry(idx)
+            .and_modify(|inf| {
+                inf.explicit_name = Some(meta.name.clone());
+                inf.nullable = meta.nullable;
+            })
+            .or_insert_with(|| InferredParamCol {
+                qualifier: None,
+                column: meta.name.to_lowercase(),
+                resolved_type: None,
+                wrap_as_array: false,
+                unwrap_array_element: false,
+                is_slice: false,
+                explicit_name: Some(meta.name.clone()),
+                nullable: meta.nullable,
+            });
     }
 }
 
@@ -602,62 +743,6 @@ pub(crate) struct QmarkAndSlicePositions {
     pub qmark_index_by_pos: HashMap<usize, u32>,
     pub indexed_slices: Vec<(usize, usize, u32, String)>,
     pub all_indices: Vec<u32>,
-}
-
-/// Assign 1-based parameter indices in document order across `?` placeholders and `sqlc.slice(...)`.
-pub(crate) fn collect_qmark_and_slice_positions(
-    raw_sql: &str,
-    masked_sql: &str,
-) -> QmarkAndSlicePositions {
-    let slices = crate::generator::placeholders::extract_sqlc_slices(raw_sql);
-    let qmarks: Vec<usize> = extract_qmark_positions(masked_sql)
-        .into_iter()
-        .filter(|pos| !slices.iter().any(|s| *pos >= s.start && *pos < s.end))
-        .collect();
-
-    enum Slot {
-        Qmark(usize),
-        Slice(usize, usize, String),
-    }
-
-    let mut slots: Vec<(usize, Slot)> = Vec::with_capacity(qmarks.len() + slices.len());
-    for pos in qmarks {
-        slots.push((pos, Slot::Qmark(pos)));
-    }
-    for s in slices {
-        slots.push((s.start, Slot::Slice(s.start, s.end, s.name)));
-    }
-    slots.sort_by_key(|(pos, _)| *pos);
-
-    let mut qmark_index_by_pos = HashMap::new();
-    let mut indexed_slices = Vec::new();
-    let mut all_indices = Vec::with_capacity(slots.len());
-
-    for (i, (_, slot)) in slots.into_iter().enumerate() {
-        let idx = (i + 1) as u32;
-        all_indices.push(idx);
-        match slot {
-            Slot::Qmark(pos) => {
-                qmark_index_by_pos.insert(pos, idx);
-            }
-            Slot::Slice(start, end, name) => {
-                indexed_slices.push((start, end, idx, name));
-            }
-        }
-    }
-
-    QmarkAndSlicePositions {
-        qmark_index_by_pos,
-        indexed_slices,
-        all_indices,
-    }
-}
-
-pub(crate) fn extract_qmark_positions(masked_sql: &str) -> Vec<usize> {
-    masked_sql
-        .char_indices()
-        .filter_map(|(i, ch)| (ch == '?').then_some(i))
-        .collect()
 }
 
 fn collect_qmark_where_matches(
@@ -761,6 +846,35 @@ pub(crate) fn infer_qmark_param_columns_in_span(
         &positions.qmark_index_by_pos,
         &mut result,
     );
+
+    // Infer parameters inside `UPDATE ... SET col = COALESCE(?, col)` expressions
+    for (col, expr_offset, expr_text) in extract_update_set_assignments(scope_masked) {
+        for (local_pos, ch) in expr_text.char_indices() {
+            if ch == '?' {
+                let global_pos = span_start + expr_offset + local_pos;
+                if let Some(&idx) = positions.qmark_index_by_pos.get(&global_pos) {
+                    result
+                        .entry(idx)
+                        .or_insert_with(|| InferredParamCol::new(None, col.clone()));
+                }
+            }
+        }
+    }
+
+    // Infer `LIMIT ?` / `OFFSET ?` as integer/bigint when not already inferred
+    for m in SHARED_QMARK_LIMIT_OFFSET_RE.find_iter(scope_masked) {
+        let global_q_pos = span_start + m.end() - 1;
+        if let Some(&idx) = positions.qmark_index_by_pos.get(&global_q_pos) {
+            let col_name = if m.as_str().to_ascii_lowercase().starts_with("offset") {
+                "offset"
+            } else {
+                "limit"
+            };
+            result.entry(idx).or_insert_with(|| {
+                InferredParamCol::new_typed(col_name.to_string(), make_bigint_type())
+            });
+        }
+    }
 
     result
 }
@@ -970,6 +1084,7 @@ pub(crate) fn build_params(
                 name: names[i].clone(),
                 sql_type,
                 is_slice: inferred.is_some_and(|inf| inf.is_slice),
+                nullable: inferred.is_some_and(|inf| inf.nullable),
             }
         })
         .collect()

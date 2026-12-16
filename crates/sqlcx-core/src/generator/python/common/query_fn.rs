@@ -9,7 +9,7 @@ use std::path::Path;
 use crate::error::Result;
 use crate::generator::GeneratedFile;
 use crate::generator::keywords::escape_python_ident;
-use crate::generator::placeholders::{SqlToken, query_has_slice_params, tokenize_sql_params};
+use crate::generator::placeholders::{SqlToken, query_has_slice_params, tokenize_query_params};
 use crate::generator::python::common::{
     PyTypeMap, escape_sql, generate_params_class, generate_row_class,
 };
@@ -47,7 +47,7 @@ pub trait PyDriverShape: PyTypeMap {
 }
 
 fn build_py_slice_preamble(query: &QueryDef, style: PySliceStyle) -> String {
-    let tokens = tokenize_sql_params(&query.sql, &query.params);
+    let tokens = tokenize_query_params(query);
     let mut lines = vec![
         "    values: list[Any] = []".to_string(),
         "    sql_parts: list[str] = []".to_string(),

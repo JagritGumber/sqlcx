@@ -132,6 +132,7 @@ mod tests {
                 json_shape: None,
             },
             is_slice: false,
+            nullable: false,
         }];
         let out = rewrite_named(
             "WHERE note != 'price $1' AND name ILIKE '%' || $1 || '%'",

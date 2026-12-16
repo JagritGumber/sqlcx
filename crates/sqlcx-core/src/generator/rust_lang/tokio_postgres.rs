@@ -4,9 +4,9 @@ use std::path::Path;
 
 use crate::error::Result;
 use crate::generator::keywords::{escape_rust_ident, escape_rust_param_ident};
-use crate::generator::placeholders::{SqlToken, query_has_slice_params, tokenize_sql_params};
+use crate::generator::placeholders::{SqlToken, query_has_slice_params, tokenize_query_params};
 use crate::generator::rust_lang::common::{
-    param_type_with_overrides, row_field_type_with_overrides, rust_type_with_overrides,
+    owned_param_type_for_def, param_type_for_def, row_field_type_with_overrides,
 };
 use crate::generator::{DriverGenerator, GeneratedFile};
 use crate::ir::{Overrides, QueryCommand, QueryDef, SqlcxIR};
@@ -69,7 +69,7 @@ fn generate_batch_params_struct(query: &QueryDef, overrides: &Overrides) -> Opti
         .iter()
         .map(|p| {
             let field_name = escape_rust_ident(&p.name);
-            let field_type = rust_type_with_overrides(&p.sql_type, overrides);
+            let field_type = owned_param_type_for_def(p, overrides);
             format!("    pub {field_name}: {field_type},")
         })
         .collect();
@@ -132,12 +132,12 @@ fn generate_query_function(query: &QueryDef, overrides: &Overrides) -> String {
     let mut params_sig = String::from("client: &tokio_postgres::Client");
     for p in &query.params {
         let pname = escape_rust_param_ident(&p.name, "client");
-        let ptype = param_type_with_overrides(&p.sql_type, overrides);
+        let ptype = param_type_for_def(p, overrides);
         params_sig.push_str(&format!(", {pname}: {ptype}"));
     }
 
     let (sql_expr, params_array, preamble) = if has_slices {
-        let tokens = tokenize_sql_params(&query.sql, &query.params);
+        let tokens = tokenize_query_params(query);
         let mut lines = vec![
             "    let mut sql = String::new();".to_string(),
             "    let mut args: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();"

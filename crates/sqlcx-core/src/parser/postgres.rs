@@ -15,11 +15,13 @@ use crate::parser::ddl::{
 use crate::parser::diagnostics::ensure_query_diagnostics_clean;
 use crate::parser::expr::SqlDialect;
 use crate::parser::joins::parse_join_clauses;
+use crate::parser::named_params::{NamedParamDialect, rewrite_named_params};
 use crate::parser::upsert::parse_upsert;
 use crate::parser::{
-    DatabaseParser, InferredParamCol, apply_column_annotations, build_params,
-    extract_insert_value_bindings, extract_subquery_spans, find_from_table_in_sql,
-    infer_slice_params_in_span, mask_sql_string_literals, merge_inferred_params,
+    DatabaseParser, InferredParamCol, apply_column_annotations, apply_named_param_meta,
+    build_params, extract_insert_value_bindings, extract_subquery_spans,
+    extract_update_set_assignments, find_from_table_in_sql, infer_slice_params_in_span,
+    make_bigint_type, mask_sql_string_literals, merge_inferred_params,
     resolve_inferred_param_types, resolve_returning_columns_in_sql, split_query_blocks,
 };
 
@@ -65,6 +67,9 @@ static REVERSE_ANY_PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+
+static DOLLAR_LIMIT_OFFSET_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(LIMIT|OFFSET)\s+\$(\d+)").unwrap());
 
 // ── Type mapping ─────────────────────────────────────────────────────────────
 
@@ -454,6 +459,31 @@ fn infer_param_columns(sql: &str) -> HashMap<u32, InferredParamCol> {
     // WHERE/SET pattern (handles optional qualifier e.g. `o.slug = $1` and `FUNC(u.email) = $1`)
     collect_where_dollar_matches(&masked, &mut result);
 
+    // Infer parameters inside `UPDATE ... SET col = COALESCE($1, col)` expressions
+    for (col, _, expr_text) in extract_update_set_assignments(&masked) {
+        for cap in PARAM_INDEX_RE.captures_iter(&expr_text) {
+            if let Ok(idx) = cap[1].parse::<u32>()
+                && idx > 0
+            {
+                result
+                    .entry(idx)
+                    .or_insert_with(|| InferredParamCol::new(None, col.clone()));
+            }
+        }
+    }
+
+    // Infer `LIMIT $N` / `OFFSET $N` as bigint when not already inferred
+    for cap in DOLLAR_LIMIT_OFFSET_RE.captures_iter(&masked) {
+        if let Ok(idx) = cap[2].parse::<u32>()
+            && idx > 0
+        {
+            let col_name = cap[1].to_lowercase();
+            result
+                .entry(idx)
+                .or_insert_with(|| InferredParamCol::new_typed(col_name, make_bigint_type()));
+        }
+    }
+
     result
 }
 
@@ -521,8 +551,11 @@ impl DatabaseParser for PostgresParser {
         let mut queries = Vec::new();
 
         for block in blocks {
+            let rewritten = rewrite_named_params(&block.sql, NamedParamDialect::Dollar);
+            let block_sql = rewritten.sql;
+
             let cte_res = resolve_cte_context_for_dialect(
-                &block.sql,
+                &block_sql,
                 tables,
                 enums,
                 SqlDialect::Postgres,
@@ -533,12 +566,12 @@ impl DatabaseParser for PostgresParser {
                 Some(res) => (&res.effective_tables, res.main_start),
                 None => (tables, 0),
             };
-            let main_sql = &block.sql[main_start..];
+            let main_sql = &block_sql[main_start..];
 
             let table = find_from_table_in_sql(main_sql, effective_tables);
             let alias_map = parse_join_clauses(main_sql, effective_tables, source_file).ok();
-            let dollar_param_indices = extract_param_indices(&block.sql);
-            let raw_slices = extract_sqlc_slices(&block.sql);
+            let dollar_param_indices = extract_param_indices(&block_sql);
+            let raw_slices = extract_sqlc_slices(&block_sql);
             let mut next_slice_idx = dollar_param_indices.iter().copied().max().unwrap_or(0);
             let mut slice_idx_by_name: HashMap<String, u32> = HashMap::new();
             let mut indexed_slices: Vec<(usize, usize, u32, String)> = Vec::new();
@@ -563,18 +596,18 @@ impl DatabaseParser for PostgresParser {
                 &block.comments,
                 main_sql,
                 cte_scopes,
-                &block.sql,
+                &block_sql,
                 effective_tables,
                 &dollar_param_indices,
                 true,
                 source_file,
             )?;
 
-            let masked_full = mask_sql_string_literals(&block.sql);
+            let masked_full = mask_sql_string_literals(&block_sql);
             let mut inferred_cols = HashMap::new();
             if let Some(res) = &cte_res {
                 for (start, end, scope_tables) in &res.cte_scopes {
-                    let cte_sql = &block.sql[*start..*end];
+                    let cte_sql = &block_sql[*start..*end];
                     let cte_table = find_from_table_in_sql(cte_sql, scope_tables);
                     let cte_alias_map = parse_join_clauses(cte_sql, scope_tables, source_file).ok();
                     let mut cte_inferred = infer_param_columns(cte_sql);
@@ -621,7 +654,7 @@ impl DatabaseParser for PostgresParser {
                     infer_slice_params_in_span(
                         &masked_full,
                         main_start,
-                        block.sql.len(),
+                        block_sql.len(),
                         &indexed_slices,
                     ),
                 );
@@ -653,6 +686,7 @@ impl DatabaseParser for PostgresParser {
                 }
             }
 
+            apply_named_param_meta(&mut inferred_cols, &rewritten.named_meta);
             let params = build_params(
                 &block.comments,
                 table,
@@ -663,8 +697,7 @@ impl DatabaseParser for PostgresParser {
             let returns =
                 resolve_return_columns(main_sql, table, effective_tables, enums, source_file)?;
 
-            let clean_sql = block
-                .sql
+            let clean_sql = block_sql
                 .trim_end()
                 .trim_end_matches(';')
                 .trim()
@@ -675,6 +708,7 @@ impl DatabaseParser for PostgresParser {
                 command: block.command,
                 sql: clean_sql,
                 params,
+                param_occurrences: Vec::new(),
                 returns,
                 source_file: source_file.to_string(),
             });
@@ -1701,5 +1735,68 @@ WHERE id IN (sqlc.slice('user_ids')) AND status = $1;
                 .category,
             SqlTypeCategory::Number
         );
+    }
+
+    #[test]
+    fn resolves_named_params_arg_narg_and_at_in_postgres() {
+        let parser = PostgresParser::new();
+        let (tables, enums) = parser.parse_schema(SCHEMA_SQL).unwrap();
+        let sql = r#"
+-- name: SearchUsers :many
+SELECT id, name, email FROM users
+WHERE (sqlc.narg('email_filter') IS NULL OR email = sqlc.narg('email_filter'))
+  AND status = @status
+  AND bio = sqlc.arg('required_bio')
+LIMIT sqlc.arg('page_limit') OFFSET @page_offset;
+
+-- name: PatchUser :one
+UPDATE users
+SET name = COALESCE(sqlc.narg('name'), name),
+    bio = COALESCE(sqlc.narg('bio'), bio)
+WHERE id = @user_id
+RETURNING id, name, bio;
+"#;
+        let queries = parser
+            .parse_queries(sql, &tables, &enums, "queries/users.sql")
+            .unwrap();
+        assert_eq!(queries.len(), 2);
+
+        let search = &queries[0];
+        assert_eq!(
+            search.sql,
+            "SELECT id, name, email FROM users WHERE ($1 IS NULL OR email = $1) AND status = $2 AND bio = $3 LIMIT $4 OFFSET $5"
+        );
+        assert_eq!(search.params.len(), 5);
+        assert_eq!(search.params[0].name, "email_filter");
+        assert!(search.params[0].nullable);
+        assert_eq!(search.params[0].sql_type.category, SqlTypeCategory::String);
+        assert_eq!(search.params[1].name, "status");
+        assert!(!search.params[1].nullable);
+        assert_eq!(search.params[1].sql_type.category, SqlTypeCategory::Enum);
+        assert_eq!(search.params[2].name, "required_bio");
+        assert!(!search.params[2].nullable);
+        assert_eq!(search.params[2].sql_type.category, SqlTypeCategory::String);
+        assert_eq!(search.params[3].name, "page_limit");
+        assert!(!search.params[3].nullable);
+        assert_eq!(search.params[3].sql_type.category, SqlTypeCategory::Number);
+        assert_eq!(search.params[4].name, "page_offset");
+        assert!(!search.params[4].nullable);
+        assert_eq!(search.params[4].sql_type.category, SqlTypeCategory::Number);
+
+        let patch = &queries[1];
+        assert_eq!(
+            patch.sql,
+            "UPDATE users SET name = COALESCE($1, name), bio = COALESCE($2, bio) WHERE id = $3 RETURNING id, name, bio"
+        );
+        assert_eq!(patch.params.len(), 3);
+        assert_eq!(patch.params[0].name, "name");
+        assert!(patch.params[0].nullable);
+        assert_eq!(patch.params[0].sql_type.category, SqlTypeCategory::String);
+        assert_eq!(patch.params[1].name, "bio");
+        assert!(patch.params[1].nullable);
+        assert_eq!(patch.params[1].sql_type.category, SqlTypeCategory::String);
+        assert_eq!(patch.params[2].name, "user_id");
+        assert!(!patch.params[2].nullable);
+        assert_eq!(patch.params[2].sql_type.category, SqlTypeCategory::Number);
     }
 }

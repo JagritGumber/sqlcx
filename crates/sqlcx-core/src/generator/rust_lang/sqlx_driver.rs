@@ -6,10 +6,10 @@ use crate::generator::keywords::{
 };
 use crate::generator::placeholders::{
     PositionalPlaceholderStyle, SqlToken, query_has_slice_params, rewrite_positional_placeholders,
-    tokenize_sql_params,
+    tokenize_query_params,
 };
 use crate::generator::rust_lang::common::{
-    param_type_with_overrides, row_field_type_with_overrides, rust_type_with_overrides,
+    owned_param_type_for_def, param_type_for_def, row_field_type_with_overrides,
 };
 use crate::generator::{DriverGenerator, GeneratedFile};
 use crate::ir::{Overrides, QueryCommand, QueryDef, SqlcxIR};
@@ -142,7 +142,7 @@ fn generate_batch_params_struct(query: &QueryDef, overrides: &Overrides) -> Opti
         .iter()
         .map(|p| {
             let field_name = escape_rust_ident(&p.name);
-            let field_type = rust_type_with_overrides(&p.sql_type, overrides);
+            let field_type = owned_param_type_for_def(p, overrides);
             format!("    pub {field_name}: {field_type},")
         })
         .collect();
@@ -166,11 +166,17 @@ fn generate_query_function(
     let mut parts: Vec<String> = Vec::new();
 
     // SQL constant: omitted for dynamic slice queries, otherwise placeholder style depends on backend.
-    let (rewritten_sql, occurrence_indices) = if has_slices {
+    let (rewritten_sql, mut occurrence_indices) = if has_slices {
         (String::new(), Vec::new())
     } else {
         backend.rewrite_placeholders(&query.sql)
     };
+    if !has_slices
+        && !query.param_occurrences.is_empty()
+        && query.param_occurrences.len() == occurrence_indices.len()
+    {
+        occurrence_indices = query.param_occurrences.clone();
+    }
     if !has_slices {
         parts.push(format!(
             "pub const {}: &str = {:?};",
@@ -233,13 +239,13 @@ fn generate_query_function(
     let mut params_sig = format!("pool: &{}", backend.pool_type());
     for p in &query.params {
         let pname = escape_rust_param_ident(&p.name, "pool");
-        let ptype = param_type_with_overrides(&p.sql_type, overrides);
+        let ptype = param_type_for_def(p, overrides);
         params_sig.push_str(&format!(", {pname}: {ptype}"));
     }
 
     // Dynamic QueryBuilder path when sqlc.slice(...) parameters are present
     if has_slices {
-        let tokens = tokenize_sql_params(&query.sql, &query.params);
+        let tokens = tokenize_query_params(query);
         let mut scalar_counts: std::collections::HashMap<u32, usize> =
             std::collections::HashMap::new();
         for tok in &tokens {
@@ -646,7 +652,9 @@ mod tests {
                     json_shape: None,
                 },
                 is_slice: false,
+                nullable: false,
             }],
+            param_occurrences: vec![],
             returns: vec![],
             source_file: "q.sql".to_string(),
         };
@@ -682,7 +690,9 @@ mod tests {
                     json_shape: None,
                 },
                 is_slice: false,
+                nullable: false,
             }],
+            param_occurrences: vec![],
             returns: vec![],
             source_file: "q.sql".to_string(),
         };

@@ -78,10 +78,12 @@ pub fn generate_params_type<M: TsTypeMap + ?Sized>(map: &M, query: &QueryDef) ->
         .params
         .iter()
         .map(|p| {
+            let nullable = if p.nullable { " | null" } else { "" };
             format!(
-                "  {}: {};",
+                "  {}: {}{};",
                 ts_prop_name(&p.name),
-                ts_type(map, &p.sql_type)
+                ts_type(map, &p.sql_type),
+                nullable
             )
         })
         .collect();

@@ -1326,8 +1326,51 @@ pub fn infer_expression(raw_expr: &str, ctx: &ExprContext<'_>) -> Result<Option<
         return Ok(Some(lit));
     }
 
+    // 6.5. Boolean comparison predicates (e.g. `(xmax = 0) AS inserted`, `bio IS NOT NULL`)
+    if has_top_level_comparison(expr) {
+        return Ok(Some(InferredExpr {
+            name: "bool".to_string(),
+            sql_type: boolean_type(),
+            nullable: false,
+            source_table: None,
+            has_default: false,
+            is_null_literal: false,
+        }));
+    }
+
     // 7. Column reference (qualified or unqualified)
     resolve_column_ref(expr, ctx)
+}
+
+fn has_top_level_comparison(expr: &str) -> bool {
+    let masked = crate::parser::mask_sql_literals_and_quoted_idents(expr);
+    let bytes = masked.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            b'=' | b'<' | b'>' if depth == 0 => return true,
+            b'!' if depth == 0 && bytes.get(i + 1) == Some(&b'=') => return true,
+            _ if depth == 0 && keyword_at(bytes, i, b"IS") => {
+                // Check for `IS NULL`, `IS NOT NULL`, `IS TRUE`, `IS FALSE`, `IS DISTINCT FROM`
+                let rest = masked[i + 2..].trim_start();
+                let rb = rest.as_bytes();
+                if keyword_at(rb, 0, b"NULL")
+                    || keyword_at(rb, 0, b"NOT")
+                    || keyword_at(rb, 0, b"TRUE")
+                    || keyword_at(rb, 0, b"FALSE")
+                    || keyword_at(rb, 0, b"DISTINCT")
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 fn strip_distinct_or_all(arg: &str) -> &str {

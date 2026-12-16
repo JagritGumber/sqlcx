@@ -891,4 +891,60 @@ WHERE u.org_id = ?;
         assert_eq!(q.params[1].name, "org_id");
         assert_eq!(q.params[1].sql_type.category, SqlTypeCategory::Number);
     }
+
+    #[test]
+    fn infers_mysql_upsert_on_duplicate_key_update_and_multi_row_values() {
+        let parser = MySqlParser::new();
+        let (tables, enums) = parser.parse_schema(SCHEMA_SQL).unwrap();
+        let sql = r#"
+-- name: UpsertUser :execresult
+INSERT INTO users (name, email, bio)
+VALUES (?, ?, ?)
+ON DUPLICATE KEY UPDATE
+  name = VALUES(name),
+  bio = COALESCE(?, bio),
+  is_active = ?;
+
+-- name: UpsertUserWithAlias :exec
+INSERT INTO users (name, email)
+VALUES (?, ?) AS new_user
+ON DUPLICATE KEY UPDATE
+  name = new_user.name,
+  bio = ?;
+
+-- name: BulkInsertTwoUsers :exec
+INSERT IGNORE INTO users (name, email)
+VALUES (?, ?), (?, ?);
+"#;
+        let queries = parser.parse_queries(sql, &tables, &enums, "q.sql").unwrap();
+        assert_eq!(queries.len(), 3);
+
+        let upsert = &queries[0];
+        assert_eq!(upsert.command, QueryCommand::ExecResult);
+        assert_eq!(upsert.params.len(), 5);
+        assert_eq!(upsert.params[0].name, "name");
+        assert_eq!(upsert.params[1].name, "email");
+        assert_eq!(upsert.params[2].name, "bio_1");
+        assert_eq!(upsert.params[3].name, "bio_2");
+        assert_eq!(upsert.params[3].sql_type.category, SqlTypeCategory::String);
+        assert_eq!(upsert.params[4].name, "is_active");
+        assert_eq!(upsert.params[4].sql_type.category, SqlTypeCategory::Boolean);
+
+        let with_alias = &queries[1];
+        assert_eq!(with_alias.params.len(), 3);
+        assert_eq!(with_alias.params[0].name, "name");
+        assert_eq!(with_alias.params[1].name, "email");
+        assert_eq!(with_alias.params[2].name, "bio");
+        assert_eq!(
+            with_alias.params[2].sql_type.category,
+            SqlTypeCategory::String
+        );
+
+        let multi = &queries[2];
+        assert_eq!(multi.params.len(), 4);
+        assert_eq!(multi.params[0].name, "name_1");
+        assert_eq!(multi.params[1].name, "email_1");
+        assert_eq!(multi.params[2].name, "name_2");
+        assert_eq!(multi.params[3].name, "email_2");
+    }
 }

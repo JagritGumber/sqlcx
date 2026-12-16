@@ -363,8 +363,14 @@ pub(crate) fn resolve_cte_context_for_dialect(
             let anchor_table = find_from_table_in_sql(resolved_anchor_sql, &inner_tables);
 
             if supports_returning
-                && let Some(ret_cols) =
-                    resolve_returning_columns_in_sql(resolved_anchor_sql, anchor_table)
+                && let Some(ret_cols) = resolve_returning_columns_in_sql(
+                    resolved_anchor_sql,
+                    anchor_table,
+                    &inner_tables,
+                    enums,
+                    dialect,
+                    source_file,
+                )?
             {
                 ret_cols
             } else {

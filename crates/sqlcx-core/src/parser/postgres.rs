@@ -14,9 +14,10 @@ use crate::parser::ddl::{
 use crate::parser::diagnostics::ensure_query_diagnostics_clean;
 use crate::parser::expr::SqlDialect;
 use crate::parser::joins::parse_join_clauses;
+use crate::parser::upsert::parse_upsert;
 use crate::parser::{
     DatabaseParser, InferredParamCol, apply_column_annotations, build_params,
-    extract_insert_cols_and_values, extract_subquery_spans, find_from_table_in_sql,
+    extract_insert_value_bindings, extract_subquery_spans, find_from_table_in_sql,
     mask_sql_string_literals, merge_inferred_params, resolve_inferred_param_types,
     resolve_returning_columns_in_sql, split_query_blocks,
 };
@@ -329,27 +330,7 @@ fn extract_param_indices(sql: &str) -> Vec<u32> {
     sorted
 }
 
-fn infer_param_columns(sql: &str) -> HashMap<u32, InferredParamCol> {
-    let masked = mask_sql_string_literals(sql);
-    let mut result = HashMap::new();
-
-    // INSERT pattern (handles literals and function calls in VALUES)
-    if let Some((cols, values)) = extract_insert_cols_and_values(&masked) {
-        for (i, val_expr) in values.iter().enumerate() {
-            if let Some(col) = cols.get(i) {
-                for cap in PARAM_INDEX_RE.captures_iter(val_expr) {
-                    if let Ok(idx) = cap[1].parse::<u32>()
-                        && idx > 0
-                    {
-                        result.insert(idx, InferredParamCol::new(None, col.clone()));
-                    }
-                }
-            }
-        }
-        return result;
-    }
-
-    // WHERE/SET pattern (handles optional qualifier e.g. `o.slug = $1` and `FUNC(u.email) = $1`)
+fn collect_where_dollar_matches(slice: &str, result: &mut HashMap<u32, InferredParamCol>) {
     let sql_keywords: HashSet<&str> = [
         "not", "and", "or", "where", "set", "when", "then", "else", "case", "between", "exists",
         "any", "all", "some", "having",
@@ -357,7 +338,7 @@ fn infer_param_columns(sql: &str) -> HashMap<u32, InferredParamCol> {
     .into_iter()
     .collect();
 
-    for cap in WHERE_PARAM_RE.captures_iter(&masked) {
+    for cap in WHERE_PARAM_RE.captures_iter(slice) {
         if let Ok(idx) = cap[6].parse::<u32>()
             && idx > 0
         {
@@ -374,6 +355,52 @@ fn infer_param_columns(sql: &str) -> HashMap<u32, InferredParamCol> {
             }
         }
     }
+}
+
+fn infer_param_columns(sql: &str) -> HashMap<u32, InferredParamCol> {
+    let masked = mask_sql_string_literals(sql);
+    let mut result = HashMap::new();
+
+    // INSERT pattern (handles single-row and multi-row VALUES, literals, function calls, and upserts)
+    if let Some((_, bindings)) = extract_insert_value_bindings(&masked) {
+        for (col, _, val_expr) in &bindings {
+            for cap in PARAM_INDEX_RE.captures_iter(val_expr) {
+                if let Ok(idx) = cap[1].parse::<u32>()
+                    && idx > 0
+                {
+                    result
+                        .entry(idx)
+                        .or_insert_with(|| InferredParamCol::new(None, col.clone()));
+                }
+            }
+        }
+
+        if let Some(upsert) = parse_upsert(&masked) {
+            if let Some((_, w_clause)) = &upsert.conflict_where {
+                collect_where_dollar_matches(w_clause, &mut result);
+            }
+            for assign in &upsert.assignments {
+                collect_where_dollar_matches(&assign.expr, &mut result);
+                for cap in PARAM_INDEX_RE.captures_iter(&assign.expr) {
+                    if let Ok(idx) = cap[1].parse::<u32>()
+                        && idx > 0
+                    {
+                        result
+                            .entry(idx)
+                            .or_insert_with(|| InferredParamCol::new(None, assign.column.clone()));
+                    }
+                }
+            }
+            if let Some((_, w_clause)) = &upsert.update_where {
+                collect_where_dollar_matches(w_clause, &mut result);
+            }
+        }
+
+        return result;
+    }
+
+    // WHERE/SET pattern (handles optional qualifier e.g. `o.slug = $1` and `FUNC(u.email) = $1`)
+    collect_where_dollar_matches(&masked, &mut result);
 
     result
 }
@@ -386,7 +413,14 @@ fn resolve_return_columns(
     source_file: &str,
 ) -> Result<Vec<ColumnDef>> {
     // Check RETURNING clause first
-    if let Some(returning) = resolve_returning_columns_in_sql(sql, table) {
+    if let Some(returning) = resolve_returning_columns_in_sql(
+        sql,
+        table,
+        schema_tables,
+        enums,
+        SqlDialect::Postgres,
+        source_file,
+    )? {
         return Ok(returning);
     }
 
@@ -1415,5 +1449,93 @@ WHERE e.org_id = $2;
         assert_eq!(q.params[0].sql_type.category, SqlTypeCategory::Boolean);
         assert_eq!(q.params[1].name, "org_id");
         assert_eq!(q.params[1].sql_type.category, SqlTypeCategory::Number);
+    }
+
+    #[test]
+    fn infers_pg_upsert_on_conflict_do_update_and_do_nothing_returning() {
+        let parser = PostgresParser::new();
+        let (tables, enums) = parser.parse_schema(SCHEMA_SQL).unwrap();
+        let sql = r#"
+-- name: UpsertUser :one
+INSERT INTO users AS u (name, email, bio)
+VALUES ($1, $2, $3)
+ON CONFLICT (email)
+DO UPDATE SET
+  name = EXCLUDED.name,
+  bio = COALESCE($4, u.bio)
+WHERE u.status = $5
+RETURNING u.id, u.email, COALESCE(u.bio, '') AS bio_text, (xmax = 0) AS inserted;
+
+-- name: InsertUserIgnoreConflict :one
+INSERT INTO users (name, email)
+VALUES ($1, $2)
+ON CONFLICT (email) DO NOTHING
+RETURNING *;
+
+-- name: UpsertUserByConstraint :exec
+INSERT INTO users (name, email)
+VALUES ($1, $2)
+ON CONFLICT ON CONSTRAINT uq_users_email
+DO UPDATE SET name = $3;
+"#;
+        let queries = parser
+            .parse_queries(sql, &tables, &enums, "queries/users.sql")
+            .unwrap();
+        assert_eq!(queries.len(), 3);
+
+        let upsert = &queries[0];
+        assert_eq!(upsert.params.len(), 5);
+        assert_eq!(upsert.params[0].name, "name");
+        assert_eq!(upsert.params[0].sql_type.category, SqlTypeCategory::String);
+        assert_eq!(upsert.params[1].name, "email");
+        assert_eq!(upsert.params[2].name, "bio_1");
+        assert_eq!(upsert.params[3].name, "bio_2");
+        assert_eq!(upsert.params[3].sql_type.category, SqlTypeCategory::String);
+        assert_eq!(upsert.params[4].name, "status");
+        assert_eq!(upsert.params[4].sql_type.category, SqlTypeCategory::Enum);
+        assert_eq!(upsert.returns.len(), 4);
+        assert_eq!(upsert.returns[0].name, "id");
+        assert_eq!(upsert.returns[0].sql_type.category, SqlTypeCategory::Number);
+        assert_eq!(upsert.returns[1].name, "email");
+        assert_eq!(upsert.returns[2].alias.as_deref(), Some("bio_text"));
+        assert!(!upsert.returns[2].nullable);
+        assert_eq!(upsert.returns[3].alias.as_deref(), Some("inserted"));
+        assert_eq!(
+            upsert.returns[3].sql_type.category,
+            SqlTypeCategory::Boolean
+        );
+        assert!(!upsert.returns[3].nullable);
+
+        let ignore = &queries[1];
+        assert_eq!(ignore.params.len(), 2);
+        assert_eq!(ignore.returns.len(), 7);
+
+        let by_constraint = &queries[2];
+        assert_eq!(by_constraint.params.len(), 3);
+        assert_eq!(by_constraint.params[0].name, "name_1");
+        assert_eq!(by_constraint.params[1].name, "email");
+        assert_eq!(by_constraint.params[2].name, "name_2");
+        assert_eq!(
+            by_constraint.params[2].sql_type.category,
+            SqlTypeCategory::String
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_columns_in_upsert_conflict_and_set() {
+        let parser = PostgresParser::new();
+        let (tables, enums) = parser.parse_schema(SCHEMA_SQL).unwrap();
+
+        let bad_conflict = "-- name: BadConflict :exec\nINSERT INTO users (name, email) VALUES ($1, $2) ON CONFLICT (no_such_col) DO NOTHING;";
+        let err1 = parser
+            .parse_queries(bad_conflict, &tables, &enums, "q.sql")
+            .unwrap_err();
+        assert!(err1.to_string().contains("no_such_col"));
+
+        let bad_set = "-- name: BadSet :exec\nINSERT INTO users (name, email) VALUES ($1, $2) ON CONFLICT (email) DO UPDATE SET ghost_col = $3;";
+        let err2 = parser
+            .parse_queries(bad_set, &tables, &enums, "q.sql")
+            .unwrap_err();
+        assert!(err2.to_string().contains("ghost_col"));
     }
 }

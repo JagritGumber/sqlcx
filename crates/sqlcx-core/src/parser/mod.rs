@@ -7,6 +7,7 @@ pub mod joins;
 pub mod mysql;
 pub mod postgres;
 pub mod sqlite;
+pub mod upsert;
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -61,7 +62,7 @@ static QUERY_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static INSERT_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?is)\bINSERT\s+INTO\s+(?:[`"\[]?\w+[`"\]]?\.)?[`"\[]?\w+[`"\]]?\s*\(\s*([\w\s,`"\[\]]+)\s*\)\s*VALUES\s*\("#,
+        r#"(?is)\bINSERT\s+(?:(?:OR\s+(?:REPLACE|IGNORE|ABORT|FAIL|ROLLBACK)|IGNORE)\s+)?INTO\s+(?:[`"\[]?\w+[`"\]]?\.)?[`"\[]?\w+[`"\]]?(?:\s+AS\s+[`"\[]?\w+[`"\]]?)?\s*\(\s*([\w\s,`"\[\]]+)\s*\)\s*VALUES\s*\("#,
     )
     .unwrap()
 });
@@ -156,11 +157,13 @@ pub(crate) fn mask_sql_literals_and_quoted_idents(sql: &str) -> String {
     out
 }
 
-pub(crate) type InsertValueSpans = (Vec<String>, Vec<(usize, String)>);
+pub(crate) type InsertValueBinding = (String, usize, String);
 
-/// Extract column list, per-value expressions, and the byte start offset of
-/// each value expression (relative to `masked_sql`) from an `INSERT INTO tbl (cols) VALUES (...)`.
-pub(crate) fn extract_insert_cols_and_value_spans(masked_sql: &str) -> Option<InsertValueSpans> {
+/// Extract column list and `(column_name, byte_offset, value_expr)` bindings across one or
+/// more `VALUES (...), (...)` tuples in an `INSERT INTO tbl (cols) VALUES (...)` statement.
+pub(crate) fn extract_insert_value_bindings(
+    masked_sql: &str,
+) -> Option<(Vec<String>, Vec<InsertValueBinding>)> {
     let cap = INSERT_HEADER_RE.captures(masked_sql)?;
     let cols: Vec<String> = cap[1]
         .split(',')
@@ -168,51 +171,81 @@ pub(crate) fn extract_insert_cols_and_value_spans(masked_sql: &str) -> Option<In
         .filter(|s| !s.is_empty())
         .collect();
 
-    let values_start = cap.get(0)?.end();
-    let tail = &masked_sql[values_start..];
-    let mut depth = 1i32;
-    let mut end_offset = None;
-    for (idx, ch) in tail.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    end_offset = Some(idx);
-                    break;
+    let mut cursor = cap.get(0)?.end();
+    let mut bindings = Vec::new();
+
+    loop {
+        let tail = &masked_sql[cursor..];
+        let mut depth = 1i32;
+        let mut end_offset = None;
+        for (idx, ch) in tail.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end_offset = Some(idx);
+                        break;
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
+
+        let tuple_end = end_offset?;
+        let values_body = &tail[..tuple_end];
+        let mut part_start = 0usize;
+        let mut col_idx = 0usize;
+        let mut d = 0i32;
+
+        for (idx, ch) in values_body.char_indices() {
+            match ch {
+                '(' => d += 1,
+                ')' => d -= 1,
+                ',' if d == 0 => {
+                    let slice = &values_body[part_start..idx];
+                    let trimmed = slice.trim();
+                    if !trimmed.is_empty() {
+                        if let Some(col) = cols.get(col_idx) {
+                            let lead = slice.len() - slice.trim_start().len();
+                            bindings.push((
+                                col.clone(),
+                                cursor + part_start + lead,
+                                trimmed.to_string(),
+                            ));
+                        }
+                        col_idx += 1;
+                    }
+                    part_start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        let slice = &values_body[part_start..];
+        let trimmed = slice.trim();
+        if !trimmed.is_empty()
+            && let Some(col) = cols.get(col_idx)
+        {
+            let lead = slice.len() - slice.trim_start().len();
+            bindings.push((col.clone(), cursor + part_start + lead, trimmed.to_string()));
+        }
+
+        // Check for another `, (...)` row tuple in multi-row INSERT VALUES
+        let after_tuple = &masked_sql[cursor + tuple_end + 1..];
+        let ws1 = after_tuple.len() - after_tuple.trim_start().len();
+        let after_ws1 = &after_tuple[ws1..];
+        if let Some(after_comma) = after_ws1.strip_prefix(',') {
+            let ws2 = after_comma.len() - after_comma.trim_start().len();
+            let after_ws2 = &after_comma[ws2..];
+            if after_ws2.starts_with('(') {
+                cursor = cursor + tuple_end + 1 + ws1 + 1 + ws2 + 1;
+                continue;
+            }
+        }
+        break;
     }
 
-    let values_body = &tail[..end_offset?];
-    let mut parts = Vec::new();
-    let mut part_start = 0usize;
-    let mut d = 0i32;
-    for (idx, ch) in values_body.char_indices() {
-        match ch {
-            '(' => d += 1,
-            ')' => d -= 1,
-            ',' if d == 0 => {
-                let slice = &values_body[part_start..idx];
-                let trimmed = slice.trim();
-                if !trimmed.is_empty() {
-                    let lead = slice.len() - slice.trim_start().len();
-                    parts.push((values_start + part_start + lead, trimmed.to_string()));
-                }
-                part_start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    let slice = &values_body[part_start..];
-    let trimmed = slice.trim();
-    if !trimmed.is_empty() {
-        let lead = slice.len() - slice.trim_start().len();
-        parts.push((values_start + part_start + lead, trimmed.to_string()));
-    }
-    Some((cols, parts))
+    Some((cols, bindings))
 }
 
 /// Extract column list and per-value expression list from an `INSERT INTO tbl (cols) VALUES (...)`
@@ -220,8 +253,8 @@ pub(crate) fn extract_insert_cols_and_value_spans(masked_sql: &str) -> Option<In
 pub(crate) fn extract_insert_cols_and_values(
     masked_sql: &str,
 ) -> Option<(Vec<String>, Vec<String>)> {
-    let (cols, spans) = extract_insert_cols_and_value_spans(masked_sql)?;
-    Some((cols, spans.into_iter().map(|(_, v)| v).collect()))
+    let (cols, bindings) = extract_insert_value_bindings(masked_sql)?;
+    Some((cols, bindings.into_iter().map(|(_, _, v)| v).collect()))
 }
 
 pub(crate) fn find_from_table_in_sql<'a>(
@@ -301,45 +334,101 @@ pub(crate) fn extract_subquery_spans(masked_sql: &str) -> Vec<(usize, usize)> {
 pub(crate) fn resolve_returning_columns_in_sql(
     sql: &str,
     table: Option<&TableDef>,
-) -> Option<Vec<ColumnDef>> {
-    let cap = SHARED_RETURNING_RE.captures(sql)?;
+    schema_tables: &[TableDef],
+    enums: &[EnumDef],
+    dialect: crate::parser::expr::SqlDialect,
+    source_file: &str,
+) -> Result<Option<Vec<ColumnDef>>> {
+    let Some(cap) = SHARED_RETURNING_RE.captures(sql) else {
+        return Ok(None);
+    };
     let cols_part = cap[1].trim();
+    let Some(table) = table else {
+        return Ok(Some(Vec::new()));
+    };
 
-    if cols_part == "*" {
-        return Some(table.map(|t| t.columns.clone()).unwrap_or_default());
+    let masked = mask_sql_string_literals(sql);
+    let target_alias = crate::parser::upsert::extract_insert_target_alias(&masked);
+    let mut alias_map = AliasMap::new();
+    alias_map.insert(&table.name, table);
+    if let Some(ref alias) = target_alias {
+        alias_map.insert(alias, table);
     }
 
-    let table = table?;
-    Some(
-        cols_part
-            .split(',')
-            .map(|s| {
-                let expr_lower = s.trim().to_lowercase();
-                if let Some(alias_cap) = SHARED_ALIAS_RE.captures(&expr_lower) {
-                    let actual = &alias_cap[1];
-                    let alias = alias_cap[2].to_string();
-                    table
-                        .columns
-                        .iter()
-                        .find(|c| c.name == actual)
-                        .map(|c| {
-                            let mut col = c.clone();
-                            col.alias = Some(alias);
-                            col
-                        })
-                        .unwrap_or_else(|| make_unknown_column(actual))
-                } else {
-                    let name = strip_ident_quotes(&expr_lower);
-                    table
-                        .columns
-                        .iter()
-                        .find(|c| c.name == name)
-                        .cloned()
-                        .unwrap_or_else(|| make_unknown_column(name))
+    let expr_ctx = crate::parser::expr::ExprContext {
+        dialect,
+        table: Some(table),
+        alias_map: Some(&alias_map),
+        schema_tables,
+        enums,
+        source_file,
+        is_multi_table: false,
+    };
+
+    let mut returns = Vec::new();
+    for item in split_column_defs(cols_part) {
+        let trimmed = item.trim();
+        if trimmed == "*" {
+            returns.extend(table.columns.clone());
+            continue;
+        }
+        if let Some(prefix) = trimmed.strip_suffix(".*") {
+            let qual = strip_ident_quotes(prefix).to_lowercase();
+            if qual == table.name || target_alias.as_deref() == Some(qual.as_str()) {
+                returns.extend(table.columns.clone());
+                continue;
+            }
+        }
+
+        let (lhs, explicit_alias) = crate::parser::joins::split_as_alias(trimmed);
+        let lhs_trimmed = lhs.trim();
+
+        // Direct qualified column reference: `tbl.col` or `alias.col`
+        if let Some((qual_raw, col_raw)) = lhs_trimmed.split_once('.')
+            && !lhs_trimmed.contains('(')
+            && !lhs_trimmed.contains(' ')
+        {
+            let qual = strip_ident_quotes(qual_raw).to_lowercase();
+            let col_name = strip_ident_quotes(col_raw).to_lowercase();
+            if (qual == table.name || target_alias.as_deref() == Some(qual.as_str()))
+                && let Some(found) = table.columns.iter().find(|c| c.name == col_name)
+            {
+                let mut col = found.clone();
+                if let Some(a) = explicit_alias {
+                    col.alias = Some(strip_ident_quotes(a).to_lowercase());
                 }
-            })
-            .collect(),
-    )
+                returns.push(col);
+                continue;
+            }
+        }
+
+        // Direct bare column reference
+        let bare = strip_ident_quotes(lhs_trimmed).to_lowercase();
+        if let Some(found) = table.columns.iter().find(|c| c.name == bare) {
+            let mut col = found.clone();
+            if let Some(a) = explicit_alias {
+                col.alias = Some(strip_ident_quotes(a).to_lowercase());
+            }
+            returns.push(col);
+            continue;
+        }
+
+        // General SQL expression (e.g. COALESCE(...), CAST(...), (xmax = 0) AS inserted)
+        if let Some(inferred) =
+            crate::parser::expr::infer_select_expression(lhs_trimmed, explicit_alias, &expr_ctx)?
+        {
+            returns.push(inferred);
+            continue;
+        }
+
+        let mut col = make_unknown_column(&bare);
+        if let Some(a) = explicit_alias {
+            col.alias = Some(strip_ident_quotes(a).to_lowercase());
+        }
+        returns.push(col);
+    }
+
+    Ok(Some(returns))
 }
 
 #[derive(Clone, Debug)]
@@ -381,10 +470,6 @@ pub(crate) fn resolve_inferred_param_types(
     }
 }
 
-static SHARED_ALIAS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)^[`"\[]?(\w+)[`"\]]?\s+as\s+[`"\[]?(\w+)[`"\]]?$"#).unwrap()
-});
-
 pub(crate) fn extract_qmark_positions(masked_sql: &str) -> Vec<usize> {
     masked_sql
         .char_indices()
@@ -392,36 +477,12 @@ pub(crate) fn extract_qmark_positions(masked_sql: &str) -> Vec<usize> {
         .collect()
 }
 
-pub(crate) fn infer_qmark_param_columns_in_span(
-    masked_full: &str,
-    span_start: usize,
-    span_end: usize,
+fn collect_qmark_where_matches(
+    slice: &str,
+    slice_global_start: usize,
     question_positions: &[usize],
-) -> HashMap<u32, InferredParamCol> {
-    let scope_masked = &masked_full[span_start..span_end];
-    let mut result = HashMap::new();
-
-    if let Some((cols, val_spans)) = extract_insert_cols_and_value_spans(scope_masked) {
-        for (i, (val_offset, val_expr)) in val_spans.iter().enumerate() {
-            if let Some(col) = cols.get(i) {
-                for (local_pos, ch) in val_expr.char_indices() {
-                    if ch == '?' {
-                        let global_pos = span_start + val_offset + local_pos;
-                        if let Some(idx_0based) =
-                            question_positions.iter().position(|&p| p == global_pos)
-                        {
-                            result.insert(
-                                (idx_0based + 1) as u32,
-                                InferredParamCol::new(None, col.clone()),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        return result;
-    }
-
+    result: &mut HashMap<u32, InferredParamCol>,
+) {
     let sql_keywords: std::collections::HashSet<&str> = [
         "not", "and", "or", "where", "set", "when", "then", "else", "case", "between", "exists",
         "any", "all", "some", "having",
@@ -429,9 +490,9 @@ pub(crate) fn infer_qmark_param_columns_in_span(
     .into_iter()
     .collect();
 
-    for cap in SHARED_QMARK_WHERE_PARAM_RE.captures_iter(scope_masked) {
+    for cap in SHARED_QMARK_WHERE_PARAM_RE.captures_iter(slice) {
         let match_end = cap.get(0).unwrap().end();
-        let global_q_pos = span_start + match_end - 1;
+        let global_q_pos = slice_global_start + match_end - 1;
         if let Some(idx_0based) = question_positions.iter().position(|&p| p == global_q_pos) {
             let idx = (idx_0based + 1) as u32;
             if cap.get(1).is_some() && cap.get(3).is_some() {
@@ -446,6 +507,79 @@ pub(crate) fn infer_qmark_param_columns_in_span(
             }
         }
     }
+}
+
+pub(crate) fn infer_qmark_param_columns_in_span(
+    masked_full: &str,
+    span_start: usize,
+    span_end: usize,
+    question_positions: &[usize],
+) -> HashMap<u32, InferredParamCol> {
+    let scope_masked = &masked_full[span_start..span_end];
+    let mut result = HashMap::new();
+
+    if let Some((_, bindings)) = extract_insert_value_bindings(scope_masked) {
+        for (col, val_offset, val_expr) in &bindings {
+            for (local_pos, ch) in val_expr.char_indices() {
+                if ch == '?' {
+                    let global_pos = span_start + val_offset + local_pos;
+                    if let Some(idx_0based) =
+                        question_positions.iter().position(|&p| p == global_pos)
+                    {
+                        result.insert(
+                            (idx_0based + 1) as u32,
+                            InferredParamCol::new(None, col.clone()),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Also infer parameters inside ON CONFLICT ... DO UPDATE SET / WHERE
+        // and MySQL ON DUPLICATE KEY UPDATE clauses.
+        if let Some(upsert) = crate::parser::upsert::parse_upsert(scope_masked) {
+            if let Some((w_start, w_clause)) = &upsert.conflict_where {
+                collect_qmark_where_matches(
+                    w_clause,
+                    span_start + *w_start,
+                    question_positions,
+                    &mut result,
+                );
+            }
+            for assign in &upsert.assignments {
+                collect_qmark_where_matches(
+                    &assign.expr,
+                    span_start + assign.expr_start,
+                    question_positions,
+                    &mut result,
+                );
+                for (local_pos, ch) in assign.expr.char_indices() {
+                    if ch == '?' {
+                        let global_pos = span_start + assign.expr_start + local_pos;
+                        if let Some(idx_0based) =
+                            question_positions.iter().position(|&p| p == global_pos)
+                        {
+                            result.entry((idx_0based + 1) as u32).or_insert_with(|| {
+                                InferredParamCol::new(None, assign.column.clone())
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some((w_start, w_clause)) = &upsert.update_where {
+                collect_qmark_where_matches(
+                    w_clause,
+                    span_start + *w_start,
+                    question_positions,
+                    &mut result,
+                );
+            }
+        }
+
+        return result;
+    }
+
+    collect_qmark_where_matches(scope_masked, span_start, question_positions, &mut result);
 
     result
 }

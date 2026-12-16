@@ -192,7 +192,14 @@ fn resolve_return_columns(
     enums: &[EnumDef],
     source_file: &str,
 ) -> Result<Vec<ColumnDef>> {
-    if let Some(returning) = resolve_returning_columns_in_sql(sql, table) {
+    if let Some(returning) = resolve_returning_columns_in_sql(
+        sql,
+        table,
+        schema_tables,
+        enums,
+        SqlDialect::Sqlite,
+        source_file,
+    )? {
         return Ok(returning);
     }
 
@@ -849,5 +856,56 @@ WHERE u.org_id = ?;
         assert_eq!(q.params[0].sql_type.category, SqlTypeCategory::String);
         assert_eq!(q.params[1].name, "org_id");
         assert_eq!(q.params[1].sql_type.category, SqlTypeCategory::Number);
+    }
+
+    #[test]
+    fn infers_sqlite_upsert_on_conflict_do_update_and_do_nothing_returning() {
+        let parser = SqliteParser::new();
+        let (tables, enums) = parser.parse_schema(SCHEMA_SQL).unwrap();
+        let sql = r#"
+-- name: UpsertUser :one
+INSERT INTO users (name, email, bio)
+VALUES (?, ?, ?)
+ON CONFLICT (email)
+DO UPDATE SET
+  name = excluded.name,
+  bio = COALESCE(?, users.bio)
+WHERE users.is_active = ?
+RETURNING id, email, name;
+
+-- name: InsertUserIfAbsent :one
+INSERT INTO users (name, email)
+VALUES (?, ?)
+ON CONFLICT (email) DO NOTHING
+RETURNING *;
+
+-- name: ReplaceUser :exec
+INSERT OR REPLACE INTO users (name, email) VALUES (?, ?);
+"#;
+        let queries = parser.parse_queries(sql, &tables, &enums, "q.sql").unwrap();
+        assert_eq!(queries.len(), 3);
+
+        let upsert = &queries[0];
+        assert_eq!(upsert.params.len(), 5);
+        assert_eq!(upsert.params[0].name, "name");
+        assert_eq!(upsert.params[1].name, "email");
+        assert_eq!(upsert.params[2].name, "bio_1");
+        assert_eq!(upsert.params[3].name, "bio_2");
+        assert_eq!(upsert.params[3].sql_type.category, SqlTypeCategory::String);
+        assert_eq!(upsert.params[4].name, "is_active");
+        assert_eq!(upsert.params[4].sql_type.category, SqlTypeCategory::Boolean);
+        assert_eq!(upsert.returns.len(), 3);
+        assert_eq!(upsert.returns[0].name, "id");
+        assert_eq!(upsert.returns[1].name, "email");
+        assert_eq!(upsert.returns[2].name, "name");
+
+        let ignore = &queries[1];
+        assert_eq!(ignore.params.len(), 2);
+        assert_eq!(ignore.returns.len(), 10);
+
+        let replace = &queries[2];
+        assert_eq!(replace.params.len(), 2);
+        assert_eq!(replace.params[0].name, "name");
+        assert_eq!(replace.params[1].name, "email");
     }
 }

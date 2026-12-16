@@ -76,7 +76,7 @@ impl fmt::Display for QueryDiagnostic {
 
 static INSERT_TARGET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?is)^\s*INSERT\s+INTO\s+(?:(?:[`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?)\.)?([`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?)"#,
+        r#"(?is)^\s*INSERT\s+(?:(?:OR\s+(?:REPLACE|IGNORE|ABORT|FAIL|ROLLBACK)|IGNORE)\s+)?INTO\s+(?:(?:[`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?)\.)?([`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?)"#,
     )
     .unwrap()
 });
@@ -544,6 +544,88 @@ fn validate_single_statement(
             }
         }
 
+        // Check upsert clauses (ON CONFLICT ... / ON DUPLICATE KEY UPDATE ...)
+        if let Some(upsert) = crate::parser::upsert::parse_upsert(&masked) {
+            for col in &upsert.conflict_columns {
+                if !table
+                    .columns
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(col))
+                {
+                    push_diag(
+                        out,
+                        DiagnosticCode::UnknownColumn,
+                        source_file,
+                        query_name,
+                        format!(
+                            "column `{col}` not found on table `{}` in ON CONFLICT target",
+                            table.name
+                        ),
+                    );
+                }
+            }
+            for assign in &upsert.assignments {
+                if !table
+                    .columns
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(&assign.column))
+                {
+                    push_diag(
+                        out,
+                        DiagnosticCode::UnknownColumn,
+                        source_file,
+                        query_name,
+                        format!(
+                            "column `{}` not found on table `{}` in upsert UPDATE clause",
+                            assign.column, table.name
+                        ),
+                    );
+                }
+            }
+            let mut upsert_aliases = AliasMap::new();
+            upsert_aliases.insert(&table.name, table);
+            upsert_aliases.insert("excluded", table);
+            if let Some(ref alias) = upsert.target_alias {
+                upsert_aliases.insert(alias, table);
+            }
+            for (_, w_clause) in [&upsert.conflict_where, &upsert.update_where]
+                .into_iter()
+                .flatten()
+            {
+                let where_depth0 = mask_nested_parens(w_clause);
+                check_qualified_refs_in_clause(
+                    &where_depth0,
+                    &upsert_aliases,
+                    query_name,
+                    source_file,
+                    out,
+                );
+                let without_qualified = QUALIFIED_IDENT_RE.replace_all(&where_depth0, " ");
+                for cap in BARE_WHERE_CMP_RE.captures_iter(&without_qualified) {
+                    let ident = strip_ident_quotes(&cap[1]);
+                    if is_sql_keyword(ident) {
+                        continue;
+                    }
+                    if !table
+                        .columns
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(ident))
+                    {
+                        push_diag(
+                            out,
+                            DiagnosticCode::UnknownColumn,
+                            source_file,
+                            query_name,
+                            format!(
+                                "column `{ident}` not found on table `{}` in upsert WHERE clause",
+                                table.name
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
         // Check RETURNING clause
         validate_returning_clause(stmt_sql, table, query_name, source_file, out);
         return;
@@ -833,10 +915,22 @@ fn validate_returning_clause(
     if cols_part == "*" {
         return;
     }
+    let masked = mask_sql_string_literals(stmt_sql);
+    let target_alias = crate::parser::upsert::extract_insert_target_alias(&masked);
+    let mut alias_map = AliasMap::new();
+    alias_map.insert(&table.name, table);
+    if let Some(ref alias) = target_alias {
+        alias_map.insert(alias, table);
+    }
+
     for item in split_column_defs(cols_part) {
         let (lhs, _) = split_as_alias(&item);
-        if is_simple_bare_ident(lhs) {
-            let ident = strip_ident_quotes(lhs);
+        let lhs_trimmed = lhs.trim();
+        if lhs_trimmed == "*" || lhs_trimmed.ends_with(".*") {
+            continue;
+        }
+        if is_simple_bare_ident(lhs_trimmed) {
+            let ident = strip_ident_quotes(lhs_trimmed);
             if is_sql_keyword(ident) {
                 continue;
             }
@@ -856,6 +950,8 @@ fn validate_returning_clause(
                     ),
                 );
             }
+        } else {
+            check_qualified_refs_in_clause(lhs_trimmed, &alias_map, query_name, source_file, out);
         }
     }
 }

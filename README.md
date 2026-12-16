@@ -217,16 +217,23 @@ Write SQL once. Generate TypeScript, Python, Go, and Rust from the same schema a
 
 sqlcx generates code at build time. The output imports only your database driver. There is nothing between your query and the wire: no engine, no proxy, no runtime library.
 
-### Inline `@enum` annotations
+### Inline `@enum` annotations and typed enums
 
-Define string enum values directly above a column definition:
+Define standalone `CREATE TYPE ... AS ENUM` types or inline string enum values directly above a column definition:
 
 ```sql
+CREATE TYPE user_status AS ENUM ('active', 'inactive', 'banned');
+
 -- @enum("draft", "published", "archived")
 status TEXT NOT NULL DEFAULT 'draft'
 ```
 
-Generates a literal union in TypeScript (TypeBox/Zod) or `Literal[...]` in Python Pydantic.
+Generates collision-safe typed enums across all four targets:
+
+- **TypeScript**: TypeBox `Type.Union([Type.Literal(...)])` and Zod `z.enum([...])` schemas with static types, avoiding collisions with imported symbols (`Type`, `Static`, `z`) and `Select*`/`Insert*` models.
+- **Rust**: `pub enum` with `serde` + `sqlx::Type` renames, `as_str()`, and `Display` for both `CREATE TYPE AS ENUM` and inline column `@enum` / MySQL `ENUM(...)` definitions.
+- **Python**: `class Name(str, Enum)` with sanitized, deduplicated variant names for standalone enums and `Literal[...]` for inline column enums.
+- **Go**: string-backed enum types with typed constants and a `Valid() bool` method for both standalone and inline column enums.
 
 ### Inline `@json` annotations
 
@@ -239,18 +246,30 @@ preferences JSONB
 
 Generates a typed object schema with deterministic sorted keys. Supports nested objects, arrays (`string[]`), and nullable fields (`string?`).
 
-### `@param` named parameters
+### Named parameter overrides (`sqlc.arg`, `sqlc.narg`, `@name`, and `-- @param`)
 
-Give query parameters descriptive names:
+Give query parameters explicit names and nullable vs required overrides across PostgreSQL, MySQL, and SQLite:
 
 ```sql
 -- name: SearchUsers :many
--- @param $1 query
--- @param $2 limit
 SELECT id, name, email FROM users
-WHERE name ILIKE '%' || $1 || '%'
-LIMIT $2;
+WHERE (sqlc.narg('email_filter') IS NULL OR email = sqlc.narg('email_filter'))
+  AND bio = sqlc.arg('required_bio')
+  AND status = @status
+LIMIT sqlc.arg('page_limit') OFFSET @page_offset;
+
+-- name: PatchUserProfile :one
+UPDATE users
+SET name = COALESCE(sqlc.narg('name'), name),
+    bio = COALESCE(sqlc.narg('bio'), bio)
+WHERE id = @user_id
+RETURNING id, name, bio;
 ```
+
+- **`sqlc.narg('name')`**: explicitly marks the parameter nullable (`string | null` in TypeScript, `str | None` in Python, `*string` in Go, `Option<&str>` in Rust), even when compared against a `NOT NULL` column.
+- **`sqlc.arg('name')` and `@name`**: explicitly mark the parameter required (non-nullable).
+- **Deduplication into dialect placeholders**: repeated references to the same named parameter collapse into a single parameter argument, emitting reused `$N` in PostgreSQL and ordered `?` / `%s` bindings in MySQL and SQLite drivers.
+- **`-- @param $N name`**: comment-based overrides continue to work for positional `$1` / `?` queries.
 
 ### Query commands
 
@@ -434,6 +453,64 @@ WHERE id IN (sqlc.slice('user_ids')) AND name = $1;
 - **`= ANY($1)` / `!= ALL($1)` / `$1 = ANY(tags)`**: infers array parameter types (`number[]` in TypeScript, `list[int]` in Python, `[]int64` in Go, `&[i32]` in Rust) and unwraps element types when matching against array columns.
 - **`sqlc.slice('name')`**: emits zero-runtime dynamic placeholder expansion across TypeScript (`pg`, `bun-sql`, `mysql2`, `better-sqlite3`), Python (`psycopg`, `asyncpg`, `mysql-connector`, `sqlite3`), Go (`pgx`, `database/sql` with `strings.Builder`), and Rust (`sqlx::QueryBuilder` and `tokio-postgres`).
 
+### SQL `VIEW` and `MATERIALIZED VIEW` inference
+
+sqlcx parses `CREATE [OR REPLACE] [TEMP] [MATERIALIZED] VIEW` DDL across PostgreSQL, MySQL, and SQLite (including explicit column alias lists, CTEs inside views, chained views, `WITH [NO] DATA`, and `WITH CHECK OPTION`) and infers exact column types and join nullability:
+
+```sql
+CREATE VIEW user_directory (user_id, email, org_id, org_slug, bio_text) AS
+SELECT u.id, u.email, u.org_id, o.slug, COALESCE(u.bio, '')
+FROM users u
+LEFT JOIN orgs o ON o.id = u.org_id;
+
+CREATE MATERIALIZED VIEW org_member_stats AS
+SELECT o.id, o.slug, COUNT(u.id) AS member_count
+FROM orgs o
+LEFT JOIN users u ON u.org_id = o.id
+GROUP BY o.id, o.slug
+WITH NO DATA;
+
+-- name: ListOrgDirectoryWithStats :many
+SELECT d.user_id, d.email, d.bio_text, s.member_count
+FROM user_directory d
+INNER JOIN org_member_stats s ON s.id = d.org_id
+WHERE s.member_count >= $1;
+```
+
+Queries selecting `*`, projecting columns, filtering in `WHERE`, or joining against views and materialized views infer exact column and parameter types and run full column diagnostics.
+
+### Deterministic SQL formatting (`sqlcx fmt`)
+
+Canonicalize SQL query files deterministically while preserving `-- name:` headers, `-- @param` annotations, regular comments, string literals, quoted identifiers, and `sqlc.arg` / `sqlc.narg` / `sqlc.slice` / `@name` macros:
+
+```bash
+# Format all project query files from sqlcx.toml in place
+sqlcx fmt
+
+# CI mode: verify formatting without writing files (exits non-zero if changes are needed)
+sqlcx fmt --check
+
+# Format or check explicit file/directory paths with optional JSON output
+sqlcx fmt sql/queries/users.sql --check --json
+```
+
+### Offline schema and query lineage graph (`sqlcx graph`)
+
+Trace table foreign keys, view/materialized-view dependencies, and query read/write edges completely offline with zero disk writes:
+
+```bash
+# Human-readable lineage summary
+sqlcx graph
+
+# Structured JSON lineage graph (nodes, edges, summary)
+sqlcx graph --json
+
+# Mermaid flowchart LR diagram
+sqlcx graph --mermaid
+```
+
+`sqlcx graph` distinguishes `table`, `view`, `materialized_view`, and `query` nodes and emits deterministic sorted edges for `foreign_key`, `view_depends_on`, `query_reads`, and `query_writes` (`insert`, `update`, `delete`).
+
 ### Offline SQL linting and project stats
 
 Analyze query safety, schema usage, and project metrics offline with zero disk writes:
@@ -500,6 +577,11 @@ sqlcx supports:
 - Compound queries: `UNION`, `UNION ALL`, `INTERSECT`, and `EXCEPT` with branch arity checking, type/nullability unification, and per-branch parameter inference
 - Batch mutations and reserved keywords: `:batchexec` batch helpers across all 12 drivers, comment/quote-aware placeholder rewriting, and automatic reserved-keyword identifier escaping across TypeScript, Python, Go, and Rust
 - Schema diffing and safety analysis: deterministic offline comparison of tables, columns, nullability, constraints, and enums with dialect-aware SQL migration plans and `--check-destructive` breaking-change classification (`sqlcx diff`)
+- Named parameter overrides: `sqlc.arg('name')`, `sqlc.narg('name')`, and `@name` across Postgres, MySQL, and SQLite with nullable vs required resolution, deduplication into dialect placeholders, `UPDATE SET COALESCE(...)`, and `LIMIT`/`OFFSET` inference
+- Views and materialized views: `CREATE [OR REPLACE] [TEMP] [MATERIALIZED] VIEW` DDL parsing (explicit column lists, CTEs inside views, chained views, `WITH [NO] DATA`, `WITH CHECK OPTION`) with exact column and join inference
+- Hardened typed enums: collision-safe `CREATE TYPE AS ENUM` and inline `@enum` / MySQL `ENUM(...)` codegen across TypeScript, Rust, Python, and Go
+- Deterministic SQL formatter: `sqlcx fmt` with `--check` CI mode and `--json` output, preserving `-- name:` headers and comments idempotently
+- Offline lineage graph: `sqlcx graph` (`--json` and `--mermaid`) tracing foreign keys, view dependencies, and query read/write edges across tables and views
 - Offline linting and project stats: deterministic `sqlcx lint` and `sqlcx stats` with `--json` and `--strict` CI exit codes
 - Multi-table `INNER JOIN`, `LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN`, and `FULL [OUTER] JOIN` with qualified columns, left-to-right nullability propagation, and qualified `WHERE` parameter type inference across joined tables
 - CTEs (`WITH` and `WITH RECURSIVE`, chained CTEs, compound CTEs, explicit CTE column lists, and `RETURNING` data-modifying CTEs) with scoped parameter inference across CTE bodies and outer queries
@@ -553,9 +635,9 @@ sqlcx hashes your SQL files together with the active parser into `.sqlcx/ir.json
 
 | Parser | Features |
 |--------|----------|
-| `postgres` | `CREATE TYPE ... AS ENUM`, arrays (`TEXT[]`, `VARCHAR(255)[]`), `JSONB`, `UUID`, `SMALLSERIAL`/`SERIAL`/`BIGSERIAL`, `GENERATED` columns, composite PKs, `CHECK`/`UNIQUE`, quoted identifiers, `$1` params, `= ANY($1)` & `sqlc.slice`, `ON CONFLICT ... DO UPDATE/DO NOTHING RETURNING`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`::`, window functions, scalar subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `:batchexec`, query diagnostics, offline linter, schema diff & safety analyzer |
-| `mysql` | Inline `ENUM(...)`, `TINYINT(1)` booleans, `DATETIME`, `AUTO_INCREMENT`, `GENERATED ALWAYS AS`, table options (`ENGINE`/`CHARSET`), composite PKs, `UNIQUE KEY`/`CHECK`, backtick identifiers, `?` params, `sqlc.slice`, `ON DUPLICATE KEY UPDATE`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`CAST`, window functions, scalar subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `:batchexec`, query diagnostics, offline linter, schema diff & safety analyzer |
-| `sqlite` | Type affinity mapping, `DATETIME`, `AUTOINCREMENT`, `STRICT`/`WITHOUT ROWID`, composite PKs, `CHECK`/`UNIQUE`, `"..."`/`[...]` identifiers, `?` params, `sqlc.slice`, `ON CONFLICT ... DO UPDATE/DO NOTHING RETURNING`, `INSERT OR REPLACE`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`CAST`, window functions, scalar subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `:batchexec`, query diagnostics, offline linter, schema diff & safety analyzer |
+| `postgres` | `CREATE TYPE ... AS ENUM`, `CREATE [MATERIALIZED] VIEW`, arrays (`TEXT[]`, `VARCHAR(255)[]`), `JSONB`, `UUID`, `SMALLSERIAL`/`SERIAL`/`BIGSERIAL`, `GENERATED` columns, composite PKs, `CHECK`/`UNIQUE`, quoted identifiers, `$1` / `sqlc.arg` / `sqlc.narg` / `@name` params, `= ANY($1)` & `sqlc.slice`, `ON CONFLICT ... DO UPDATE/DO NOTHING RETURNING`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`::`, window functions, scalar subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `:batchexec`, query diagnostics, offline linter, formatter, lineage graph, schema diff & safety analyzer |
+| `mysql` | Inline `ENUM(...)`, `CREATE [OR REPLACE] VIEW`, `TINYINT(1)` booleans, `DATETIME`, `AUTO_INCREMENT`, `GENERATED ALWAYS AS`, table options (`ENGINE`/`CHARSET`), composite PKs, `UNIQUE KEY`/`CHECK`, backtick identifiers, `?` / `sqlc.arg` / `sqlc.narg` / `@name` params, `sqlc.slice`, `ON DUPLICATE KEY UPDATE`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`CAST`, window functions, scalar subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `:batchexec`, query diagnostics, offline linter, formatter, lineage graph, schema diff & safety analyzer |
+| `sqlite` | Type affinity mapping, `CREATE [TEMP] VIEW`, `DATETIME`, `AUTOINCREMENT`, `STRICT`/`WITHOUT ROWID`, composite PKs, `CHECK`/`UNIQUE`, `"..."`/`[...]` identifiers, `?` / `sqlc.arg` / `sqlc.narg` / `@name` params, `sqlc.slice`, `ON CONFLICT ... DO UPDATE/DO NOTHING RETURNING`, `INSERT OR REPLACE`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`CAST`, window functions, scalar subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `:batchexec`, query diagnostics, offline linter, formatter, lineage graph, schema diff & safety analyzer |
 
 ---
 
@@ -573,6 +655,8 @@ sqlcx diff <from> <to> --sql              # Emit standalone migration plan SQL o
 sqlcx diff <from> <to> --check-destructive # Exit non-zero if destructive/breaking migration operations are detected
 sqlcx lint [--json] [--strict]            # Offline SQL query and schema usage linter (zero disk writes)
 sqlcx stats [--json] [--strict]           # Offline schema, query, parameter, coverage, and target metrics (zero disk writes)
+sqlcx fmt [paths...] [--check] [--json]   # Deterministic SQL query canonicalizer and formatter (--check CI mode)
+sqlcx graph [--json | --mermaid]          # Offline table FK, view dependency, and query read/write lineage graph
 sqlcx init                                # Scaffold sql/ directory, migrations/, and sqlcx.toml
 sqlcx schema                # Emit JSON Schema for sqlcx.toml / sqlcx.json validation
 sqlcx migrate new <name>    # Create a new timestamped migration file
@@ -581,7 +665,7 @@ sqlcx migrate status        # Show pending, applied, and drifted migrations
 sqlcx --version             # Print CLI version
 ```
 
-`sqlcx check`, `sqlcx generate --dry-run`, `sqlcx inspect [--json]`, `sqlcx lint [--json] [--strict]`, and `sqlcx stats [--json] [--strict]` run completely offline with zero disk writes (neither generated files nor `.sqlcx/ir.json` are created or modified). They validate `sqlcx.toml`/`sqlcx.json`, schema and query files, missing `-- name:` annotations, SQL query diagnostics (`unresolved_table`, `unknown_column`, `ambiguous_column`, `parameter_gap`), lint rules (`missing_where_clause`, `select_star_join`, `duplicate_param_name`, `unused_table`, `unused_column`), duplicate table/enum/query names (including casing collisions), and overlapping output file paths across targets.
+`sqlcx check`, `sqlcx generate --dry-run`, `sqlcx inspect [--json]`, `sqlcx lint [--json] [--strict]`, `sqlcx stats [--json] [--strict]`, `sqlcx fmt --check`, and `sqlcx graph [--json | --mermaid]` run completely offline with zero disk writes (neither generated files nor `.sqlcx/ir.json` are created or modified). They validate `sqlcx.toml`/`sqlcx.json`, schema and query files, missing `-- name:` annotations, SQL query diagnostics (`unresolved_table`, `unknown_column`, `ambiguous_column`, `parameter_gap`), lint rules (`missing_where_clause`, `select_star_join`, `duplicate_param_name`, `unused_table`, `unused_column`), duplicate table/enum/query names (including casing collisions), and overlapping output file paths across targets.
 
 `sqlcx inspect --json` prints deterministic camelCase JSON to stdout containing `parser`, `sqlDir`, `summary` (`tableCount`, `enumCount`, `queryCount`, `targetCount`, `generatedFileCount`), `tables`, `enums`, `queries` (each with `name`, `command`, `sourceFile`, `sql`, `params`, and inferred `returns`), and `targets` (each with `language`, `schema`, `driver`, `out`, `overrides`, and planned `files`).
 
@@ -689,9 +773,11 @@ sqlcx/
 ├── crates/
 │   ├── sqlcx-core/          # Core library (parser, IR, codegen, optional migrate)
 │   │   └── src/
-│   │       ├── parser/        # SQL parsers (postgres, mysql, sqlite, ddl, joins, cte, expr, compound, upsert, diagnostics)
-│   │       ├── generator/     # Language plugins (typescript, python, go, rust_lang, keywords, placeholders)
+│   │       ├── parser/        # SQL parsers (postgres, mysql, sqlite, ddl, views, named_params, joins, cte, expr, compound, upsert, diagnostics)
+│   │       ├── generator/     # Language plugins (typescript, python, go, rust_lang, enums, keywords, placeholders)
 │   │       ├── migrate/       # Optional PostgreSQL migration runner
+│   │       ├── formatter.rs   # Deterministic SQL query canonicalizer and formatter
+│   │       ├── graph.rs       # Offline schema foreign key, view dependency, and query lineage graph
 │   │       ├── linter.rs      # Deterministic offline SQL query and schema linter
 │   │       ├── schema_diff.rs # Deterministic offline schema diff, migration plan, and destructive safety analyzer
 │   │       ├── annotations.rs

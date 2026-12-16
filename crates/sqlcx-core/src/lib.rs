@@ -4,6 +4,7 @@ pub mod config;
 pub mod error;
 pub mod generator;
 pub mod ir;
+pub mod linter;
 #[cfg(feature = "migrate")]
 pub mod migrate;
 pub mod param_naming;

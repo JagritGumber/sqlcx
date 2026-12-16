@@ -377,7 +377,89 @@ Tables, columns, aliases, query names, and parameters that collide with host-lan
 - **TypeScript**: escapes reserved function names (`delete_`, `import_`) and quotes reserved interface properties and bracket accesses (`params["default"]`).
 - **Batch execution (`:batchexec`)**: generates typed batch helpers across all 12 drivers (native `executemany` in Python, single prepared-statement loops in `better-sqlite3`, and typed `Params` slices/arrays in TypeScript, Go, and Rust) with comment- and quote-aware placeholder rewriting.
 
-### Offline schema diffing and migration planning
+### Upserts (`ON CONFLICT` and `ON DUPLICATE KEY UPDATE`)
+
+sqlcx parses upsert clauses across PostgreSQL, SQLite, and MySQL, inferring parameters in `VALUES`, `DO UPDATE SET`, `ON DUPLICATE KEY UPDATE`, and conflict/update `WHERE` predicates, plus typed `RETURNING` results:
+
+```sql
+-- PostgreSQL / SQLite
+-- name: UpsertUser :one
+-- @param $3 initial_bio
+-- @param $4 fallback_bio
+INSERT INTO users AS u (email, name, bio)
+VALUES ($1, $2, $3)
+ON CONFLICT (email)
+DO UPDATE SET
+  name = EXCLUDED.name,
+  bio = COALESCE($4, u.bio)
+WHERE u.status = $5
+RETURNING u.id, u.email, COALESCE(u.bio, '') AS bio_text, (xmax = 0) AS inserted;
+
+-- name: InsertUserIfAbsent :one
+INSERT INTO users (email, name)
+VALUES ($1, $2)
+ON CONFLICT (email) DO NOTHING
+RETURNING *;
+
+-- MySQL
+-- name: UpsertMysqlUser :execresult
+INSERT INTO users (email, name, bio)
+VALUES (?, ?, ?)
+ON DUPLICATE KEY UPDATE
+  name = VALUES(name),
+  bio = COALESCE(?, bio);
+```
+
+- Validates conflict targets, upsert `SET` columns, and upsert `WHERE` references against the target table schema.
+- Infers expression and predicate projections in `RETURNING` (such as `COALESCE(...)` and `(xmax = 0) AS inserted`).
+
+### Array and slice parameters (`= ANY($1)` and `sqlc.slice`)
+
+Filter by lists of values with PostgreSQL native array operators or portable `sqlc.slice('name')` expansion across all four languages:
+
+```sql
+-- PostgreSQL native array parameter (`id = ANY($1)`) and element membership (`$2 = ANY(tags)`)
+-- name: FindUsersByIdsAndTag :many
+SELECT id, email, name
+FROM users
+WHERE id = ANY($1) AND $2 = ANY(tags);
+
+-- Portable slice expansion across Postgres, MySQL, and SQLite
+-- name: FindUsersByIdSlice :many
+SELECT id, email, name
+FROM users
+WHERE id IN (sqlc.slice('user_ids')) AND name = $1;
+```
+
+- **`= ANY($1)` / `!= ALL($1)` / `$1 = ANY(tags)`**: infers array parameter types (`number[]` in TypeScript, `list[int]` in Python, `[]int64` in Go, `&[i32]` in Rust) and unwraps element types when matching against array columns.
+- **`sqlc.slice('name')`**: emits zero-runtime dynamic placeholder expansion across TypeScript (`pg`, `bun-sql`, `mysql2`, `better-sqlite3`), Python (`psycopg`, `asyncpg`, `mysql-connector`, `sqlite3`), Go (`pgx`, `database/sql` with `strings.Builder`), and Rust (`sqlx::QueryBuilder` and `tokio-postgres`).
+
+### Offline SQL linting and project stats
+
+Analyze query safety, schema usage, and project metrics offline with zero disk writes:
+
+```bash
+# Lint SQL queries and schema usage (human or JSON output)
+sqlcx lint
+sqlcx lint --json
+sqlcx lint --strict
+
+# Report schema, query, command, parameter, coverage, and target metrics
+sqlcx stats
+sqlcx stats --json
+sqlcx stats --strict
+```
+
+`sqlcx lint` enforces deterministic offline rules:
+
+- `missing_where_clause` (error): detects `UPDATE` and `DELETE` statements without a top-level `WHERE` clause (upserts via `ON CONFLICT DO UPDATE` are allowed).
+- `select_star_join` (error): detects unqualified `SELECT *` across multi-table `JOIN`s.
+- `duplicate_param_name` (warning): detects duplicate `-- @param` override names and repeated inferred column bindings lacking explicit `-- @param` annotations.
+- `unused_table` / `unused_column` (warning): detects schema tables and columns never referenced by any query.
+
+By default, `sqlcx lint` exits non-zero on errors; `--strict` also fails on warnings. `sqlcx stats --strict` fails if any lint issues or unused schema tables/columns are present.
+
+### Offline schema diffing and migration safety analysis
 
 Compare any two SQL schema files or directories offline with `sqlcx diff`:
 
@@ -390,9 +472,12 @@ sqlcx diff sql/v1 sql/v2 --parser postgres --json
 
 # Standalone SQL migration plan (for piping into a migration file)
 sqlcx diff sql/v1.sql sql/v2.sql --sql
+
+# CI safety gate: exit non-zero on destructive or breaking operations
+sqlcx diff sql/v1.sql sql/v2.sql --check-destructive
 ```
 
-`sqlcx diff` detects added/dropped/altered tables, added/dropped/altered columns (type, nullability, and default changes), primary key and unique constraint diffs, and enum diffs (added, removed, and reordered values). It generates a deterministic, dialect-aware migration plan (`postgres`, `mysql`, `sqlite`) with destructive-change flags and safety warnings (such as dropping columns/tables, removing PostgreSQL enum values, tightening `NOT NULL`, or SQLite column-alter table rebuild notes).
+`sqlcx diff` detects added/dropped/altered tables, added/dropped/altered columns (type, parameterized length/precision, nullability, and default changes), primary key and unique constraint diffs, and enum diffs (added, removed, and reordered values). With `--check-destructive`, the migration safety analyzer classifies breaking operations (`drop_table`, `drop_column`, `drop_enum`, `enum_value_removed`, `type_narrowing`, `not_null_without_default`, and `set_not_null`) and exits non-zero while allowing safe additive and type-widening changes (such as `INTEGER` to `BIGINT` or `VARCHAR(64)` to `VARCHAR(255)`).
 
 ### Deterministic SQL query diagnostics
 
@@ -407,12 +492,15 @@ During parsing (`sqlcx generate`, `sqlcx check`, and `sqlcx inspect`), sqlcx run
 
 sqlcx supports:
 
-- Single-table queries: `SELECT *`, `SELECT u.*`, partial `SELECT col1, col2 [AS alias]`, single-table qualified selects (`u.id, u.email AS user_email`), `INSERT ... VALUES (...)` (including mixed literals and functions), `UPDATE`, `DELETE`, and `RETURNING ... [AS alias]`
+- Single-table queries: `SELECT *`, `SELECT u.*`, partial `SELECT col1, col2 [AS alias]`, single-table qualified selects (`u.id, u.email AS user_email`), `INSERT ... VALUES (...)` (including multi-row values, literals, and functions), `UPDATE`, `DELETE`, and `RETURNING ... [AS alias]`
+- Upserts: PostgreSQL and SQLite `INSERT ... ON CONFLICT (...) / ON CONSTRAINT ... DO UPDATE SET / DO NOTHING [RETURNING ...]`, SQLite `INSERT OR REPLACE` / `INSERT OR IGNORE`, and MySQL `INSERT ... [AS alias] ON DUPLICATE KEY UPDATE ...` / `INSERT IGNORE`
+- Array and slice parameters: PostgreSQL `= ANY($1)` / `!= ALL($1)` / `$1 = ANY(array_col)` and cross-dialect `sqlc.slice('name')` dynamic placeholder expansion across TypeScript, Python, Go, and Rust
 - Expressions and aggregates: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `COALESCE`, `IFNULL`, `NULLIF`, `CAST(... AS ...)`, Postgres `::` casts, `EXISTS` / `NOT EXISTS`, and `CASE WHEN ... THEN ... [ELSE ...] END`
 - Window functions and scalar subqueries: `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, `CUME_DIST`, `PERCENT_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, windowed aggregates, and scalar `(SELECT ...)` subqueries
 - Compound queries: `UNION`, `UNION ALL`, `INTERSECT`, and `EXCEPT` with branch arity checking, type/nullability unification, and per-branch parameter inference
 - Batch mutations and reserved keywords: `:batchexec` batch helpers across all 12 drivers, comment/quote-aware placeholder rewriting, and automatic reserved-keyword identifier escaping across TypeScript, Python, Go, and Rust
-- Schema diffing: deterministic offline comparison of tables, columns, nullability, constraints, and enums with dialect-aware SQL migration plans (`sqlcx diff`)
+- Schema diffing and safety analysis: deterministic offline comparison of tables, columns, nullability, constraints, and enums with dialect-aware SQL migration plans and `--check-destructive` breaking-change classification (`sqlcx diff`)
+- Offline linting and project stats: deterministic `sqlcx lint` and `sqlcx stats` with `--json` and `--strict` CI exit codes
 - Multi-table `INNER JOIN`, `LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN`, and `FULL [OUTER] JOIN` with qualified columns, left-to-right nullability propagation, and qualified `WHERE` parameter type inference across joined tables
 - CTEs (`WITH` and `WITH RECURSIVE`, chained CTEs, compound CTEs, explicit CTE column lists, and `RETURNING` data-modifying CTEs) with scoped parameter inference across CTE bodies and outer queries
 - Complex DDL across Postgres, MySQL, and SQLite: composite `PRIMARY KEY`s, inline and table-level `UNIQUE` constraints, `CHECK` constraints, quoted identifiers (`"..."`, `` `...` ``, `[...]`), and complex `DEFAULT` / `GENERATED` expressions
@@ -465,9 +553,9 @@ sqlcx hashes your SQL files together with the active parser into `.sqlcx/ir.json
 
 | Parser | Features |
 |--------|----------|
-| `postgres` | `CREATE TYPE ... AS ENUM`, arrays (`TEXT[]`, `VARCHAR(255)[]`), `JSONB`, `UUID`, `SMALLSERIAL`/`SERIAL`/`BIGSERIAL`, `GENERATED` columns, composite PKs, `CHECK`/`UNIQUE`, quoted identifiers, `$1` params, `RETURNING`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`::`, window functions, scalar subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `:batchexec`, query diagnostics, schema diff |
-| `mysql` | Inline `ENUM(...)`, `TINYINT(1)` booleans, `DATETIME`, `AUTO_INCREMENT`, `GENERATED ALWAYS AS`, table options (`ENGINE`/`CHARSET`), composite PKs, `UNIQUE KEY`/`CHECK`, backtick identifiers, `?` params, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`CAST`, window functions, scalar subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `:batchexec`, query diagnostics, schema diff |
-| `sqlite` | Type affinity mapping, `DATETIME`, `AUTOINCREMENT`, `STRICT`/`WITHOUT ROWID`, composite PKs, `CHECK`/`UNIQUE`, `"..."`/`[...]` identifiers, `?` params, `RETURNING`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`CAST`, window functions, scalar subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `:batchexec`, query diagnostics, schema diff |
+| `postgres` | `CREATE TYPE ... AS ENUM`, arrays (`TEXT[]`, `VARCHAR(255)[]`), `JSONB`, `UUID`, `SMALLSERIAL`/`SERIAL`/`BIGSERIAL`, `GENERATED` columns, composite PKs, `CHECK`/`UNIQUE`, quoted identifiers, `$1` params, `= ANY($1)` & `sqlc.slice`, `ON CONFLICT ... DO UPDATE/DO NOTHING RETURNING`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`::`, window functions, scalar subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `:batchexec`, query diagnostics, offline linter, schema diff & safety analyzer |
+| `mysql` | Inline `ENUM(...)`, `TINYINT(1)` booleans, `DATETIME`, `AUTO_INCREMENT`, `GENERATED ALWAYS AS`, table options (`ENGINE`/`CHARSET`), composite PKs, `UNIQUE KEY`/`CHECK`, backtick identifiers, `?` params, `sqlc.slice`, `ON DUPLICATE KEY UPDATE`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`CAST`, window functions, scalar subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `:batchexec`, query diagnostics, offline linter, schema diff & safety analyzer |
+| `sqlite` | Type affinity mapping, `DATETIME`, `AUTOINCREMENT`, `STRICT`/`WITHOUT ROWID`, composite PKs, `CHECK`/`UNIQUE`, `"..."`/`[...]` identifiers, `?` params, `sqlc.slice`, `ON CONFLICT ... DO UPDATE/DO NOTHING RETURNING`, `INSERT OR REPLACE`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WITH` CTEs, aggregates/expressions/`CAST`, window functions, scalar subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `:batchexec`, query diagnostics, offline linter, schema diff & safety analyzer |
 
 ---
 
@@ -479,10 +567,13 @@ sqlcx generate --dry-run    # Validate config, SQL, and planned outputs without 
 sqlcx check                 # Offline validation of config, SQL, duplicate names, and target conflicts (zero disk writes)
 sqlcx inspect               # Offline summary of tables, enums, inferred query signatures, and targets
 sqlcx inspect --json        # Offline machine-readable JSON inspection report on stdout (zero disk writes)
-sqlcx diff <from> <to>      # Offline schema diff and dialect-aware migration plan (files or directories)
-sqlcx diff <from> <to> --json # Offline machine-readable JSON schema diff report on stdout
-sqlcx diff <from> <to> --sql  # Emit standalone migration plan SQL on stdout
-sqlcx init                  # Scaffold sql/ directory, migrations/, and sqlcx.toml
+sqlcx diff <from> <to>                    # Offline schema diff and dialect-aware migration plan (files or directories)
+sqlcx diff <from> <to> --json             # Offline machine-readable JSON schema diff report on stdout
+sqlcx diff <from> <to> --sql              # Emit standalone migration plan SQL on stdout
+sqlcx diff <from> <to> --check-destructive # Exit non-zero if destructive/breaking migration operations are detected
+sqlcx lint [--json] [--strict]            # Offline SQL query and schema usage linter (zero disk writes)
+sqlcx stats [--json] [--strict]           # Offline schema, query, parameter, coverage, and target metrics (zero disk writes)
+sqlcx init                                # Scaffold sql/ directory, migrations/, and sqlcx.toml
 sqlcx schema                # Emit JSON Schema for sqlcx.toml / sqlcx.json validation
 sqlcx migrate new <name>    # Create a new timestamped migration file
 sqlcx migrate up            # Apply pending Postgres migrations (and optionally regenerate)
@@ -490,7 +581,7 @@ sqlcx migrate status        # Show pending, applied, and drifted migrations
 sqlcx --version             # Print CLI version
 ```
 
-`sqlcx check`, `sqlcx generate --dry-run`, and `sqlcx inspect [--json]` run completely offline with zero disk writes (neither generated files nor `.sqlcx/ir.json` are created or modified). They validate `sqlcx.toml`/`sqlcx.json`, schema and query files, missing `-- name:` annotations, SQL query diagnostics (`unresolved_table`, `unknown_column`, `ambiguous_column`, `parameter_gap`), duplicate table/enum/query names (including casing collisions), and overlapping output file paths across targets.
+`sqlcx check`, `sqlcx generate --dry-run`, `sqlcx inspect [--json]`, `sqlcx lint [--json] [--strict]`, and `sqlcx stats [--json] [--strict]` run completely offline with zero disk writes (neither generated files nor `.sqlcx/ir.json` are created or modified). They validate `sqlcx.toml`/`sqlcx.json`, schema and query files, missing `-- name:` annotations, SQL query diagnostics (`unresolved_table`, `unknown_column`, `ambiguous_column`, `parameter_gap`), lint rules (`missing_where_clause`, `select_star_join`, `duplicate_param_name`, `unused_table`, `unused_column`), duplicate table/enum/query names (including casing collisions), and overlapping output file paths across targets.
 
 `sqlcx inspect --json` prints deterministic camelCase JSON to stdout containing `parser`, `sqlDir`, `summary` (`tableCount`, `enumCount`, `queryCount`, `targetCount`, `generatedFileCount`), `tables`, `enums`, `queries` (each with `name`, `command`, `sourceFile`, `sql`, `params`, and inferred `returns`), and `targets` (each with `language`, `schema`, `driver`, `out`, `overrides`, and planned `files`).
 
@@ -598,10 +689,11 @@ sqlcx/
 ├── crates/
 │   ├── sqlcx-core/          # Core library (parser, IR, codegen, optional migrate)
 │   │   └── src/
-│   │       ├── parser/      # SQL parsers (postgres, mysql, sqlite, ddl, joins, cte, expr, compound, diagnostics)
-│   │       ├── generator/   # Language plugins (typescript, python, go, rust_lang, keywords, placeholders)
-│   │       ├── migrate/     # Optional PostgreSQL migration runner
-│   │       ├── schema_diff.rs # Deterministic offline schema diff and migration-plan generator
+│   │       ├── parser/        # SQL parsers (postgres, mysql, sqlite, ddl, joins, cte, expr, compound, upsert, diagnostics)
+│   │       ├── generator/     # Language plugins (typescript, python, go, rust_lang, keywords, placeholders)
+│   │       ├── migrate/       # Optional PostgreSQL migration runner
+│   │       ├── linter.rs      # Deterministic offline SQL query and schema linter
+│   │       ├── schema_diff.rs # Deterministic offline schema diff, migration plan, and destructive safety analyzer
 │   │       ├── annotations.rs
 │   │       ├── cache.rs
 │   │       ├── config.rs
